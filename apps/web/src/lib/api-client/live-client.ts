@@ -386,6 +386,7 @@ export interface ChannelAccountApiItem {
   owner_email?: string | null;
   visibility_scope?: ChannelVisibilityScope | null;
   bot_username?: string | null;
+  default_ai_auto_reply?: boolean;
 }
 
 /** 工作区成员（业务员）账号，对应 GET /tenants/memberships。 */
@@ -574,6 +575,7 @@ type ChannelAccountRow = ChannelAccountRead &
     owner_email: string | null;
     visibility_scope: ChannelVisibilityScope | null;
     bot_username: string | null;
+    default_ai_auto_reply: boolean;
   }>;
 
 /** 渠道账号投影：ownership 字段缺省时统一回落为 null，UI 直接读不会拿到 undefined。 */
@@ -594,6 +596,7 @@ export function mapChannelAccount(row: ChannelAccountRow): ChannelAccountApiItem
     owner_email: optionalString(raw.owner_email),
     visibility_scope: optionalVisibilityScope(raw.visibility_scope),
     bot_username: optionalString(raw.bot_username),
+    default_ai_auto_reply: raw.default_ai_auto_reply === true,
   };
 }
 
@@ -1877,6 +1880,23 @@ export async function updateChannelOwnership(
         visibility_scope: body.visibility_scope,
         owner_user_id: body.owner_user_id ?? null,
         reassign_open_conversations: body.reassign_open_conversations ?? false,
+      }),
+    },
+  );
+  return mapChannelAccount(row);
+}
+
+/** 切换渠道新会话默认 AI 接管（owner/admin/manager，或本人个人渠道的 agent）。 */
+export async function updateChannelAiTakeover(
+  accountId: string,
+  defaultAiAutoReply: boolean,
+): Promise<ChannelAccountApiItem> {
+  const row = await bffFetch<ChannelAccountRow>(
+    `/v1/channels/accounts/${encodeURIComponent(accountId)}/ai-takeover`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({
+        default_ai_auto_reply: defaultAiAutoReply,
       }),
     },
   );

@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Pin, Plus, RefreshCw, Sparkles, Tag, X } from "lucide-react";
+import { AlertTriangle, Bot, Pin, Plus, RefreshCw, Sparkles, Tag, X } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
 import { useAuthSession } from "@/components/providers";
 import { ChannelRail, type ChannelFilterKey } from "@/components/inbox/channel-rail";
@@ -23,6 +23,7 @@ import { FloatingCopilot } from "@/components/ai/floating-copilot";
 import {
   fetchChannelAccounts,
   fetchPendingProposalsCount,
+  updateChannelAiTakeover,
 } from "@/lib/data-source";
 import {
   fetchFilteredConversations,
@@ -123,13 +124,15 @@ export default function InboxPage() {
     queryFn: () => fetchChannelAccounts(),
   });
 
+  const channelAccountsList = channelAccountsQuery.data?.items ?? [];
+
   const channelAccountOptions: ConversationAccountOption[] = useMemo(
     () =>
-      (channelAccountsQuery.data?.items ?? []).map((account) => ({
+      channelAccountsList.map((account) => ({
         id: account.id,
         display_name: account.display_name || account.external_account_id,
       })),
-    [channelAccountsQuery.data]
+    [channelAccountsList]
   );
 
   const allConversations: ConversationSummary[] = useMemo(() => {
@@ -172,6 +175,21 @@ export default function InboxPage() {
   }, [conversations, allConversations, selectedConversationId]);
 
   const activeConversationId = activeConversation?.id ?? null;
+  const activeChannelAccount = useMemo(() => {
+    const accountId = activeConversation?.channel_account_id;
+    if (!accountId) return null;
+    return channelAccountsList.find((account) => account.id === accountId) ?? null;
+  }, [activeConversation?.channel_account_id, channelAccountsList]);
+  const channelDefaultAiEnabled = activeChannelAccount?.default_ai_auto_reply === true;
+  const canToggleChannelDefaultAi = Boolean(
+    activeChannelAccount &&
+      (principal?.role === "owner" ||
+        principal?.role === "admin" ||
+        principal?.role === "manager" ||
+        (principal?.role === "agent" &&
+          activeChannelAccount.visibility_scope === "personal" &&
+          activeChannelAccount.owner_user_id === principal.user_id)),
+  );
   const autoReplyResult = activeConversationId
     ? (autoReplyResultsByConv[activeConversationId] ?? null)
     : null;
@@ -234,6 +252,44 @@ export default function InboxPage() {
         error instanceof Error && error.message
           ? error.message
           : bi("自动回复开关保存失败，请重试。", "Failed to save auto-reply toggle."),
+      );
+    },
+  });
+
+  const channelAiTakeoverMutation = useMutation({
+    mutationFn: ({
+      accountId,
+      enabled,
+    }: {
+      accountId: string;
+      enabled: boolean;
+      conversationId: string;
+    }) => updateChannelAiTakeover(accountId, enabled),
+    onSuccess: (updatedAccount, variables) => {
+      queryClient.setQueryData(
+        ["channels", "accounts", "inbox-filter"],
+        (previous: Awaited<ReturnType<typeof fetchChannelAccounts>> | undefined) => {
+          if (!previous) return previous;
+          return {
+            ...previous,
+            items: previous.items.map((item) =>
+              item.id === updatedAccount.id ? updatedAccount : item,
+            ),
+          };
+        },
+      );
+      void queryClient.invalidateQueries({ queryKey: ["channels", "accounts"] });
+      writeAutoReplyError(variables.conversationId, null);
+    },
+    onError: (error, variables) => {
+      writeAutoReplyError(
+        variables.conversationId,
+        error instanceof Error && error.message
+          ? error.message
+          : bi(
+              "渠道默认 AI 接管开关保存失败，请重试。",
+              "Failed to save channel default AI takeover setting.",
+            ),
       );
     },
   });
@@ -389,7 +445,7 @@ export default function InboxPage() {
         data-testid="inbox-ai-autoreply-toggle"
         role="switch"
         aria-checked={autoReplyEnabled}
-        aria-label={bi("AI 自动回复开关", "AI auto-reply switch")}
+        aria-label={bi("AI 接管开关", "AI takeover switch")}
         disabled={autoReplyToggleMutation.isPending || autoReplySettingQuery.isLoading}
         onClick={() =>
           autoReplyToggleMutation.mutate({
@@ -397,20 +453,20 @@ export default function InboxPage() {
             enabled: !autoReplyEnabled,
           })
         }
-        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11.5px] font-semibold transition-colors disabled:opacity-60 ${
+        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-semibold transition-colors disabled:opacity-60 ${
           autoReplyEnabled
-            ? "border-blue-600 bg-blue-50 text-blue-700 hover:bg-blue-100 dark:border-blue-500/60 dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-500/25"
-            : "border-gray-200 bg-white text-gray-600 hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-400 dark:hover:border-blue-500/40 dark:hover:bg-blue-500/10 dark:hover:text-blue-300"
+            ? "border-emerald-600 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-500/60 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
+            : "border-gray-200 bg-white text-gray-700 hover:border-emerald-300 hover:bg-emerald-50/70 hover:text-emerald-800 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300 dark:hover:border-emerald-500/40 dark:hover:bg-emerald-500/10 dark:hover:text-emerald-300"
         }`}
       >
-        <Sparkles className={`h-3 w-3 ${autoReplyEnabled ? "" : "opacity-60"}`} />
+        <Bot className={`h-3.5 w-3.5 ${autoReplyEnabled ? "" : "opacity-70"}`} />
         <span>
-          {bi("AI 自动回复", "AI auto-reply")}
+          {bi("AI 接管", "AI Takeover")}
           <span
             data-testid="inbox-ai-autoreply-state"
             className={`ml-1 rounded px-1 py-px text-[10px] font-bold ${
               autoReplyEnabled
-                ? "bg-blue-600 text-white dark:bg-blue-500"
+                ? "bg-emerald-600 text-white dark:bg-emerald-500"
                 : "bg-gray-200 text-gray-600 dark:bg-gray-700 dark:text-gray-300"
             }`}
           >
@@ -418,6 +474,48 @@ export default function InboxPage() {
           </span>
         </span>
       </button>
+
+      {canToggleChannelDefaultAi && activeChannelAccount && (
+        <button
+          type="button"
+          data-testid="inbox-channel-ai-takeover-toggle"
+          role="switch"
+          aria-checked={channelDefaultAiEnabled}
+          aria-label={bi("本渠道新会话默认 AI 接管开关", "Channel default AI takeover switch")}
+          title={bi(
+            "开启后，该渠道的新访客/新会话从第一条消息起自动由 AI 接管回复",
+            "When on, new conversations on this channel start with AI takeover enabled from message #1",
+          )}
+          disabled={channelAiTakeoverMutation.isPending}
+          onClick={() =>
+            channelAiTakeoverMutation.mutate({
+              accountId: activeChannelAccount.id,
+              enabled: !channelDefaultAiEnabled,
+              conversationId: activeConversation.id,
+            })
+          }
+          className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11.5px] font-semibold transition-colors disabled:opacity-60 ${
+            channelDefaultAiEnabled
+              ? "border-blue-600 bg-blue-50 text-blue-700 hover:bg-blue-100 dark:border-blue-500/60 dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-500/25"
+              : "border-gray-200 bg-white text-gray-600 hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-400 dark:hover:border-blue-500/40 dark:hover:bg-blue-500/10 dark:hover:text-blue-300"
+          }`}
+        >
+          <Sparkles className={`h-3 w-3 ${channelDefaultAiEnabled ? "" : "opacity-60"}`} />
+          <span>
+            {bi("本渠道默认接管", "Channel default AI")}
+            <span
+              data-testid="inbox-channel-ai-takeover-state"
+              className={`ml-1 rounded px-1 py-px text-[10px] font-bold ${
+                channelDefaultAiEnabled
+                  ? "bg-blue-600 text-white dark:bg-blue-500"
+                  : "bg-gray-200 text-gray-600 dark:bg-gray-700 dark:text-gray-300"
+              }`}
+            >
+              {channelDefaultAiEnabled ? bi("开", "On") : bi("关", "Off")}
+            </span>
+          </span>
+        </button>
+      )}
 
       <button
         type="button"

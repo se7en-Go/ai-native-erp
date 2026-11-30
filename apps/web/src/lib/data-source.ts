@@ -55,6 +55,7 @@ import {
   proposeGroundedReply as liveProposeGroundedReply,
   quotePdfDownloadUrl,
   sendQuotePiEmail as liveSendQuotePiEmail,
+  updateChannelAiTakeover as liveUpdateChannelAiTakeover,
   updateChannelOwnership as liveUpdateChannelOwnership,
   updatePiTemplateSettings as liveUpdatePiTemplateSettings,
   type BillingWalletResponse,
@@ -320,13 +321,21 @@ export function fetchOnboardingState(): Promise<OnboardingStateApiItem> {
   return getOnboardingState();
 }
 
+const mockChannelDefaultAi = new Map<string, boolean>();
+
 export function fetchChannelAccounts(): Promise<
   PaginatedResponse<ChannelAccountApiItem>
 > {
   if (shouldUseMockApi()) {
-    return Promise.resolve(
-      mockChannelAccounts as unknown as PaginatedResponse<ChannelAccountApiItem>,
-    );
+    const base = mockChannelAccounts as unknown as PaginatedResponse<ChannelAccountApiItem>;
+    return Promise.resolve({
+      ...base,
+      items: base.items.map((item) => ({
+        ...item,
+        default_ai_auto_reply:
+          mockChannelDefaultAi.get(item.id) ?? Boolean(item.default_ai_auto_reply),
+      })),
+    });
   }
   return liveFetchChannelAccounts();
 }
@@ -535,6 +544,33 @@ export async function updateChannelOwnership(
     };
   }
   return liveUpdateChannelOwnership(accountId, payload);
+}
+
+/** 切换渠道新会话默认 AI 接管。 */
+export async function updateChannelAiTakeover(
+  accountId: string,
+  defaultAiAutoReply: boolean,
+): Promise<ChannelAccountApiItem> {
+  if (shouldUseMockApi()) {
+    mockChannelDefaultAi.set(accountId, defaultAiAutoReply);
+    const existing = mockChannelAccounts.items.find((item) => item.id === accountId);
+    return {
+      id: accountId,
+      channel_type:
+        (existing?.channel_type as ChannelAccountApiItem["channel_type"]) ?? "telegram",
+      display_name: existing?.display_name ?? accountId,
+      external_account_id: existing?.external_account_id ?? accountId,
+      status: "active",
+      rate_limit_profile: existing?.rate_limit_profile ?? {},
+      owner_user_id: null,
+      owner_name: null,
+      owner_email: null,
+      visibility_scope: "shared",
+      bot_username: existing?.bot_username ?? null,
+      default_ai_auto_reply: defaultAiAutoReply,
+    };
+  }
+  return liveUpdateChannelAiTakeover(accountId, defaultAiAutoReply);
 }
 
 /** 断开渠道账号。 */

@@ -82,10 +82,14 @@ const CUSTOMER_CONTEXT = {
   recent_quotes: [],
 };
 
-function wrap(ui: React.ReactNode, locale: "zh" | "en" = "zh") {
+function wrap(
+  ui: React.ReactNode,
+  locale: "zh" | "en" = "zh",
+  principalOverride: Principal = PRINCIPAL,
+) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const authValue: AuthSessionState = {
-    principal: PRINCIPAL,
+    principal: principalOverride,
     isLoading: false,
     logout: vi.fn(async () => {}),
     refreshSession: vi.fn(async () => {}),
@@ -289,10 +293,38 @@ const PROPOSAL_ONLY = {
   tool_evidence: [{ source_tool_call_id: "sql-order-3" }],
 };
 
-function stubInboxFetch(runResponse: Record<string, unknown>) {
+function stubInboxFetch(
+  runResponse: Record<string, unknown>,
+  options: {
+    accounts?: Array<Record<string, unknown>>;
+  } = {},
+) {
+  const accounts = (
+    options.accounts ?? [
+      {
+        id: "acct-1",
+        channel_type: "made_in_china_email",
+        external_account_id: "mic-acct-1",
+        display_name: "MIC Account",
+        status: "active",
+        rate_limit_profile: {},
+        visibility_scope: "shared",
+        owner_user_id: null,
+        default_ai_auto_reply: false,
+      },
+    ]
+  ).map((account) => ({ ...account }));
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const { url, method } = normalizeFetchInput(input, init);
 
+    if (url.includes("/channels/accounts/acct-1/ai-takeover") && method === "PATCH") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { default_ai_auto_reply?: boolean };
+      accounts[0] = {
+        ...accounts[0],
+        default_ai_auto_reply: body.default_ai_auto_reply === true,
+      };
+      return Response.json(accounts[0]);
+    }
     if (url.includes("/ai/conversations/conv-1/auto-reply/run")) {
       return Response.json(runResponse);
     }
@@ -338,7 +370,13 @@ function stubInboxFetch(runResponse: Record<string, unknown>) {
       });
     }
     if (url.includes("/channels/accounts")) {
-      return Response.json({ items: [], total: 0, limit: 20, offset: 0, has_more: false });
+      return Response.json({
+        items: accounts,
+        total: accounts.length,
+        limit: 20,
+        offset: 0,
+        has_more: false,
+      });
     }
     if (url.includes("/ai/proposals")) {
       return Response.json({ items: [], total: 0, limit: 20, offset: 0, has_more: false });
@@ -369,6 +407,7 @@ describe("Pack E · /inbox 开关与一键 AI 查库自动回复", () => {
 
     const toggle = await screen.findByTestId("inbox-ai-autoreply-toggle");
     await waitFor(() => expect(toggle).toHaveTextContent("关"));
+    expect(toggle).toHaveTextContent("AI 接管");
     expect(toggle).toHaveAttribute("role", "switch");
     expect(toggle).toHaveAttribute("aria-checked", "false");
 
@@ -429,6 +468,44 @@ describe("Pack E · /inbox 开关与一键 AI 查库自动回复", () => {
     expect(screen.getByTestId("inbox-autoreply-risk-flags")).toHaveTextContent("refund");
     expect(screen.getByTestId("inbox-autoreply-kb-hits")).toHaveTextContent("1");
     expect(screen.getByTestId("inbox-autoreply-tool-evidence")).toHaveTextContent("1");
+  });
+
+  it("toggles channel default AI takeover via PATCH and updates badge state", async () => {
+    const fetchMock = stubInboxFetch(AUTO_REPLIED);
+
+    wrap(<InboxPage />, "zh");
+
+    const channelToggle = await screen.findByTestId("inbox-channel-ai-takeover-toggle");
+    expect(channelToggle).toHaveTextContent("本渠道默认接管");
+    expect(channelToggle).toHaveTextContent("关");
+    expect(channelToggle).toHaveAttribute("role", "switch");
+    expect(channelToggle).toHaveAttribute("aria-checked", "false");
+
+    fireEvent.click(channelToggle);
+    await waitFor(() => expect(channelToggle).toHaveTextContent("开"));
+    expect(channelToggle).toHaveAttribute("aria-checked", "true");
+
+    const patchCall = fetchMock.mock.calls.find(
+      (call) =>
+        fetchCallUrl(call).includes("/v1/channels/accounts/acct-1/ai-takeover") &&
+        fetchCallMethod(call) === "PATCH",
+    );
+    expect(patchCall).toBeDefined();
+    expect(JSON.parse(await fetchCallBody(patchCall!))).toEqual({
+      default_ai_auto_reply: true,
+    });
+  });
+
+  it("hides channel default AI takeover toggle for agent on shared channel while keeping conversation toggle", async () => {
+    stubInboxFetch(AUTO_REPLIED);
+
+    wrap(<InboxPage />, "zh", { ...PRINCIPAL, role: "agent" });
+
+    const convToggle = await screen.findByTestId("inbox-ai-autoreply-toggle");
+    expect(convToggle).toHaveTextContent("AI 接管");
+    await waitFor(() =>
+      expect(screen.queryByTestId("inbox-channel-ai-takeover-toggle")).not.toBeInTheDocument(),
+    );
   });
 });
 

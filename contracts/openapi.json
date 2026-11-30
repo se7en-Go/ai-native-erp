@@ -4069,6 +4069,11 @@
           "channel_type": {
             "$ref": "#/components/schemas/ChannelType"
           },
+          "default_ai_auto_reply": {
+            "default": false,
+            "title": "Default Ai Auto Reply",
+            "type": "boolean"
+          },
           "display_name": {
             "title": "Display Name",
             "type": "string"
@@ -23895,6 +23900,19 @@
         "title": "UnverifiedPrechatLead",
         "type": "object"
       },
+      "UpdateChannelAiTakeoverRequest": {
+        "properties": {
+          "default_ai_auto_reply": {
+            "title": "Default Ai Auto Reply",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "default_ai_auto_reply"
+        ],
+        "title": "UpdateChannelAiTakeoverRequest",
+        "type": "object"
+      },
       "UpdateChannelOwnershipRequest": {
         "properties": {
           "owner_user_id": {
@@ -33878,6 +33896,75 @@
           }
         },
         "summary": "Disconnect Channel Account",
+        "tags": [
+          "channels"
+        ]
+      }
+    },
+    "/api/v1/channels/accounts/{account_id}/ai-takeover": {
+      "patch": {
+        "operationId": "update_channel_ai_takeover_api_v1_channels_accounts__account_id__ai_takeover_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Account Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateChannelAiTakeoverRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelAccountRead"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Channel Ai Takeover",
         "tags": [
           "channels"
         ]

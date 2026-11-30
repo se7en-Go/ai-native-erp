@@ -775,6 +775,7 @@ export type CatalogCsvImportResponse = {
 export type ChannelAccountRead = {
     bot_username?: string | null;
     channel_type: ChannelType;
+    default_ai_auto_reply?: boolean;
     display_name: string;
     external_account_id: string;
     id: string;
@@ -4435,6 +4436,10 @@ export type UnverifiedPrechatLead = {
     email?: string | null;
     marketing_opt_in?: boolean;
     whatsapp_phone?: string | null;
+};
+
+export type UpdateChannelAiTakeoverRequest = {
+    default_ai_auto_reply: boolean;
 };
 
 export type UpdateChannelOwnershipRequest = {
@@ -8498,6 +8503,36 @@ export type DisconnectChannelAccountApiV1ChannelsAccountsAccountIdDeleteResponse
 };
 
 export type DisconnectChannelAccountApiV1ChannelsAccountsAccountIdDeleteResponse = DisconnectChannelAccountApiV1ChannelsAccountsAccountIdDeleteResponses[keyof DisconnectChannelAccountApiV1ChannelsAccountsAccountIdDeleteResponses];
+
+export type UpdateChannelAiTakeoverApiV1ChannelsAccountsAccountIdAiTakeoverPatchData = {
+    body: UpdateChannelAiTakeoverRequest;
+    headers?: {
+        authorization?: string | null;
+    };
+    path: {
+        account_id: string;
+    };
+    query?: never;
+    url: '/api/v1/channels/accounts/{account_id}/ai-takeover';
+};
+
+export type UpdateChannelAiTakeoverApiV1ChannelsAccountsAccountIdAiTakeoverPatchErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type UpdateChannelAiTakeoverApiV1ChannelsAccountsAccountIdAiTakeoverPatchError = UpdateChannelAiTakeoverApiV1ChannelsAccountsAccountIdAiTakeoverPatchErrors[keyof UpdateChannelAiTakeoverApiV1ChannelsAccountsAccountIdAiTakeoverPatchErrors];
+
+export type UpdateChannelAiTakeoverApiV1ChannelsAccountsAccountIdAiTakeoverPatchResponses = {
+    /**
+     * Successful Response
+     */
+    200: ChannelAccountRead;
+};
+
+export type UpdateChannelAiTakeoverApiV1ChannelsAccountsAccountIdAiTakeoverPatchResponse = UpdateChannelAiTakeoverApiV1ChannelsAccountsAccountIdAiTakeoverPatchResponses[keyof UpdateChannelAiTakeoverApiV1ChannelsAccountsAccountIdAiTakeoverPatchResponses];
 
 export type UpdateChannelOwnershipApiV1ChannelsAccountsAccountIdOwnershipPatchData = {
     body: UpdateChannelOwnershipRequest;
