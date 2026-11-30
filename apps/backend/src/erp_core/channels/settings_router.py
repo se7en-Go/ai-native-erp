@@ -62,12 +62,17 @@ class ChannelAccountRead(BaseModel):
     owner_email: str | None = None
     visibility_scope: Literal["shared", "personal"] = "shared"
     bot_username: str | None = None
+    default_ai_auto_reply: bool = False
 
 
 class UpdateChannelOwnershipRequest(BaseModel):
     visibility_scope: Literal["shared", "personal"]
     owner_user_id: UUID | None = None
     reassign_open_conversations: bool = False
+
+
+class UpdateChannelAiTakeoverRequest(BaseModel):
+    default_ai_auto_reply: bool
 
 
 class DisconnectChannelResponse(BaseModel):
@@ -174,6 +179,11 @@ def _account_columns() -> list[Any]:
     bot_username: Any = literal_column(
         "channel_accounts.config->>'bot_username'"
     ).label("bot_username")
+    default_ai_auto_reply: Any = literal_column(
+        "CASE WHEN jsonb_typeof(channel_accounts.config->'default_ai_auto_reply') = 'boolean' "
+        "THEN (channel_accounts.config->>'default_ai_auto_reply')::boolean "
+        "ELSE false END"
+    ).label("default_ai_auto_reply")
     return [
         ChannelAccount.id,
         ChannelAccount.channel_type,
@@ -186,6 +196,7 @@ def _account_columns() -> list[Any]:
         owner_email,
         ChannelAccount.visibility_scope,
         bot_username,
+        default_ai_auto_reply,
     ]
 
 
@@ -316,6 +327,73 @@ async def update_channel_ownership(
             "visibility_scope": new_scope,
             "reassign_open_conversations": payload.reassign_open_conversations,
         },
+    )
+    return await _load_account(session, principal.tenant_id, account_id)
+
+
+@router.patch("/accounts/{account_id}/ai-takeover", response_model=ChannelAccountRead)
+async def update_channel_ai_takeover(
+    account_id: UUID,
+    payload: UpdateChannelAiTakeoverRequest,
+    session: Db,
+    principal: InboxRole,
+) -> ChannelAccountRead:
+    row = (
+        (
+            await session.execute(
+                text(
+                    "SELECT owner_user_id, visibility_scope, "
+                    "CASE WHEN jsonb_typeof(config->'default_ai_auto_reply') = 'boolean' "
+                    "THEN (config->>'default_ai_auto_reply')::boolean "
+                    "ELSE false END AS default_ai_auto_reply "
+                    "FROM channel_accounts WHERE tenant_id = :tid AND id = :aid"
+                ),
+                {"tid": principal.tenant_id, "aid": account_id},
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Channel not found")
+
+    can_manage_shared = principal.role in (UserRole.OWNER, UserRole.ADMIN, UserRole.MANAGER)
+    owns_personal_channel = (
+        row["visibility_scope"] == "personal" and row["owner_user_id"] == principal.user_id
+    )
+    if not can_manage_shared and not owns_personal_channel:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="ERR_INSUFFICIENT_ROLE"
+        )
+
+    await session.execute(
+        text(
+            "UPDATE channel_accounts "
+            "SET config = jsonb_set("
+            "        COALESCE(config, CAST('{}' AS jsonb)), "
+            "        '{default_ai_auto_reply}', "
+            "        to_jsonb(CAST(:enabled AS boolean)), "
+            "        true"
+            "    ), "
+            "    updated_at = now() "
+            "WHERE tenant_id = :tid AND id = :aid"
+        ),
+        {
+            "enabled": payload.default_ai_auto_reply,
+            "tid": principal.tenant_id,
+            "aid": account_id,
+        },
+    )
+    await record_audit_event(
+        session=session,
+        tenant_id=principal.tenant_id,
+        actor_type="human_user",
+        actor_id=str(principal.user_id),
+        action="channel.ai_takeover_updated",
+        resource_type="channel_account",
+        resource_id=account_id,
+        before_state={"default_ai_auto_reply": bool(row["default_ai_auto_reply"])},
+        after_state={"default_ai_auto_reply": payload.default_ai_auto_reply},
     )
     return await _load_account(session, principal.tenant_id, account_id)
 

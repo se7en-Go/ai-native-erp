@@ -464,8 +464,11 @@ async def _persist_inbound_event(
         (
             await session.execute(
                 text(
-                    "SELECT owner_user_id, visibility_scope FROM channel_accounts "
-                    "WHERE tenant_id = :tid AND id = :aid"
+                    "SELECT owner_user_id, visibility_scope, "
+                    "CASE WHEN jsonb_typeof(config->'default_ai_auto_reply') = 'boolean' "
+                    "THEN (config->>'default_ai_auto_reply')::boolean "
+                    "ELSE false END AS default_ai_auto_reply "
+                    "FROM channel_accounts WHERE tenant_id = :tid AND id = :aid"
                 ),
                 {"tid": tenant_id, "aid": channel_account_id},
             )
@@ -475,6 +478,9 @@ async def _persist_inbound_event(
     )
     owner_user_id: uuid.UUID | None = (
         account_owner["owner_user_id"] if account_owner is not None else None
+    )
+    default_ai_auto_reply: bool = (
+        bool(account_owner["default_ai_auto_reply"]) if account_owner is not None else False
     )
 
     # Link B2B company if inquiry parser extracted one
@@ -542,13 +548,13 @@ async def _persist_inbound_event(
             text(
                 "INSERT INTO conversations ("
                 "id, tenant_id, customer_id, channel_account_id, channel_type, external_thread_id, "
-                "subject, conversation_mode, status, assigned_user_id, csw_expires_at, "
-                "fep_expires_at, ctwa_clid, "
+                "subject, conversation_mode, status, assigned_user_id, ai_auto_reply_enabled, "
+                "csw_expires_at, fep_expires_at, ctwa_clid, "
                 "human_agent_window_expires_at, "
                 "last_inbound_at, last_message_preview, unread_count, updated_at"
                 ") VALUES ("
                 ":id, :tid, :cid, :aid, :ctype, :thread, :subj, :mode, :status, :assignee, "
-                ":csw, :fep, :ctwa, :human, :last_in, :preview, :unread, now()"
+                ":ai_auto_reply, :csw, :fep, :ctwa, :human, :last_in, :preview, :unread, now()"
                 ")"
             ),
             {
@@ -562,6 +568,7 @@ async def _persist_inbound_event(
                 "mode": event.conversation_mode.value,
                 "status": ConversationStatus.OPEN.value,
                 "assignee": owner_user_id,
+                "ai_auto_reply": default_ai_auto_reply,
                 "csw": csw_until,
                 "fep": fep_until,
                 "ctwa": event.ctwa_clid,
