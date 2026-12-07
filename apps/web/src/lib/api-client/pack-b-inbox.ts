@@ -161,6 +161,7 @@ export async function uploadInboxAttachment(
   conversationId: string,
   file: File,
   caption?: string,
+  replyToMessageId?: string | null,
 ): Promise<InboxAttachmentUploadResult> {
   const trimmedCaption = (caption ?? "").trim();
   if (shouldUseMockApi()) {
@@ -183,6 +184,7 @@ export async function uploadInboxAttachment(
   const form = new FormData();
   form.append("file", file, file.name);
   if (trimmedCaption) form.append("caption", trimmedCaption);
+  if (replyToMessageId) form.append("reply_to_message_id", replyToMessageId);
 
   const created = await bffFetch<Record<string, unknown>>(
     `/api/bff/v1/inbox/conversations/${conversationId}/attachments`,

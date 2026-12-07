@@ -16,7 +16,7 @@ import {
   type ConversationFilterTab,
   type ConversationSummary,
 } from "@/components/inbox/conversation-list";
-import { MessageThread } from "@/components/inbox/message-thread";
+import { MessageThread, type InboxMessage } from "@/components/inbox/message-thread";
 import { InboxComposer } from "@/components/inbox/composer";
 import { ContextDrawer } from "@/components/inbox/context-drawer";
 import { FloatingCopilot } from "@/components/ai/floating-copilot";
@@ -41,6 +41,7 @@ import {
   updateAutoReplySetting,
   type AutoReplyRun,
 } from "@/lib/api-client/pack-e-autoreply";
+import { reactToInboxMessage } from "@/lib/api-client/whatsapp-inbox";
 import { useI18n } from "@/lib/i18n";
 
 /** 管层视角切换：全部会话 / 只看我的 / 公司公海。 */
@@ -84,6 +85,7 @@ export default function InboxPage() {
   const [metaError, setMetaError] = useState<string | null>(null);
   // 抽屉 → 回复框的单向插入通道：nonce 变更即把片段追加到草稿。
   const [replyInsert, setReplyInsert] = useState<{ text: string; nonce: number } | null>(null);
+  const [replyToMessage, setReplyToMessage] = useState<InboxMessage | null>(null);
   // Pack E / Wave 6：AI 查库自动回复的结果条与错误提示「按会话隔离」。
   // 用 Map 而不是全局标量：一次异步回复落地时，结果只能挂到发起它的那条会话上，
   // 绝不能因为用户中途切到别的买家而把结果串到别人的会话里。
@@ -175,6 +177,10 @@ export default function InboxPage() {
   }, [conversations, allConversations, selectedConversationId]);
 
   const activeConversationId = activeConversation?.id ?? null;
+
+  useEffect(() => {
+    setReplyToMessage(null);
+  }, [activeConversationId]);
   const activeChannelAccount = useMemo(() => {
     const accountId = activeConversation?.channel_account_id;
     if (!accountId) return null;
@@ -235,10 +241,26 @@ export default function InboxPage() {
   });
 
   const autoReplyEnabled = autoReplySettingQuery.data?.ai_auto_reply_enabled === true;
+  const maxAutoReplyTurns = autoReplySettingQuery.data?.max_auto_reply_turns ?? 5;
+  const autoReplyTurnsUsed = autoReplySettingQuery.data?.auto_reply_turns_used ?? 0;
+  const autoReplyHandoffReason = autoReplySettingQuery.data?.handoff_reason ?? null;
 
   const autoReplyToggleMutation = useMutation({
-    mutationFn: ({ conversationId, enabled }: { conversationId: string; enabled: boolean }) =>
-      updateAutoReplySetting(conversationId, enabled),
+    mutationFn: ({
+      conversationId,
+      enabled,
+      maxAutoReplyTurns: nextCap,
+      resetTurnCounter,
+    }: {
+      conversationId: string;
+      enabled: boolean;
+      maxAutoReplyTurns?: number;
+      resetTurnCounter?: boolean;
+    }) =>
+      updateAutoReplySetting(conversationId, enabled, {
+        maxAutoReplyTurns: nextCap,
+        resetTurnCounter,
+      }),
     onSuccess: (setting) => {
       queryClient.setQueryData(
         ["ai", "auto-reply-setting", setting.conversation_id],
@@ -312,6 +334,9 @@ export default function InboxPage() {
         queryKey: ["inbox", "messages", result.conversation_id],
       });
       void queryClient.invalidateQueries({ queryKey: ["inbox", "conversations"] });
+      void queryClient.invalidateQueries({
+        queryKey: ["ai", "auto-reply-setting", result.conversation_id],
+      });
     },
     onError: (error, variables) => {
       writeAutoReplyError(
@@ -320,6 +345,23 @@ export default function InboxPage() {
           ? error.message
           : bi("AI 自动回复执行失败，请重试。", "AI auto-reply failed. Please retry."),
       );
+    },
+  });
+
+  const reactMutation = useMutation({
+    mutationFn: ({
+      conversationId,
+      messageId,
+      emoji,
+    }: {
+      conversationId: string;
+      messageId: string;
+      emoji: string;
+    }) => reactToInboxMessage(conversationId, messageId, emoji),
+    onSuccess: (_msg, variables) => {
+      void queryClient.invalidateQueries({
+        queryKey: ["inbox", "messages", variables.conversationId],
+      });
     },
   });
 
@@ -474,6 +516,33 @@ export default function InboxPage() {
           </span>
         </span>
       </button>
+
+      <div className="inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-gray-50 px-2 py-0.5 text-[11px] font-semibold text-gray-700 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200">
+        <span data-testid="inbox-ai-turn-progress" className="tabular-nums">
+          {maxAutoReplyTurns > 0
+            ? `${autoReplyTurnsUsed}/${maxAutoReplyTurns} ${bi("轮", "turns")}`
+            : `${autoReplyTurnsUsed}/${bi("不限", "∞")}`}
+        </span>
+        <select
+          aria-label={bi("AI 自动回复轮次上限", "AI auto-reply turn limit")}
+          data-testid="inbox-ai-max-turns-select"
+          disabled={autoReplyToggleMutation.isPending}
+          value={String(maxAutoReplyTurns)}
+          onChange={(e) =>
+            autoReplyToggleMutation.mutate({
+              conversationId: activeConversation.id,
+              enabled: autoReplyEnabled,
+              maxAutoReplyTurns: Number(e.target.value),
+            })
+          }
+          className="rounded border-0 bg-transparent text-[11px] font-semibold focus:outline-none"
+        >
+          <option value="3">{bi("上限 3 轮", "Cap 3")}</option>
+          <option value="5">{bi("上限 5 轮", "Cap 5")}</option>
+          <option value="10">{bi("上限 10 轮", "Cap 10")}</option>
+          <option value="0">{bi("不限轮次", "Unlimited")}</option>
+        </select>
+      </div>
 
       {canToggleChannelDefaultAi && activeChannelAccount && (
         <button
@@ -756,6 +825,37 @@ export default function InboxPage() {
                   </button>
                 </div>
               )}
+              {autoReplyHandoffReason === "max_turns_reached" && activeConversation && (
+                <div
+                  data-testid="inbox-ai-handoff-banner"
+                  className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-[12px] text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100"
+                >
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                    <span>
+                      {bi(
+                        `AI 已达自动回复上限（${autoReplyTurnsUsed}/${maxAutoReplyTurns} 轮）并转交人工客服，等待人工跟进。`,
+                        `AI paused after reaching ${autoReplyTurnsUsed}/${maxAutoReplyTurns} auto-reply turns — handed off to human specialist.`,
+                      )}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="inbox-ai-handoff-reset-btn"
+                    disabled={autoReplyToggleMutation.isPending}
+                    onClick={() =>
+                      autoReplyToggleMutation.mutate({
+                        conversationId: activeConversation.id,
+                        enabled: true,
+                        resetTurnCounter: true,
+                      })
+                    }
+                    className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                  >
+                    {bi("重置轮次并重开 AI", "Reset & Re-enable AI")}
+                  </button>
+                </div>
+              )}
               {autoReplyResult && (
                 <div
                   data-testid="inbox-autoreply-result"
@@ -820,11 +920,22 @@ export default function InboxPage() {
                 messages={messagesQuery.data?.items ?? []}
                 onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
                 headerActions={headerActions}
+                onReplyToMessage={(msg) => setReplyToMessage(msg)}
+                onReactMessage={(msg, emoji) => {
+                  if (!activeConversation) return;
+                  reactMutation.mutate({
+                    conversationId: activeConversation.id,
+                    messageId: msg.id,
+                    emoji,
+                  });
+                }}
               />
               <InboxComposer
                 conversation={activeConversation}
                 messages={messagesQuery.data?.items ?? []}
                 insertRequest={replyInsert}
+                replyToMessage={replyToMessage}
+                onClearReplyTo={() => setReplyToMessage(null)}
               />
             </div>
             {drawerOpen && activeConversation && (

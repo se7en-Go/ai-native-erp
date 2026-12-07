@@ -120,11 +120,17 @@ class SendInboxMessageRequest(BaseModel):
     template_name: str | None = None
     template_language: str | None = None
     template_components: list[dict[str, Any]] = Field(default_factory=list)
+    reply_to_message_id: UUID | None = None
+    interactive: dict[str, Any] | None = None
     translate_to: str | None = None
     target_language: str | None = None
     translate_before_send: bool = False
     use_human_agent_tag: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class MessageReactionRequest(BaseModel):
+    emoji: str = Field(default="", max_length=16)
 
 
 class SendInboxMessageResponse(BaseModel):

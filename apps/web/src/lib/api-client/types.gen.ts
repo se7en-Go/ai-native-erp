@@ -330,11 +330,14 @@ export type AutoReplyRunRequest = {
 
 export type AutoReplyRunResponse = {
     action: 'auto_replied' | 'proposal_created' | 'abstained';
+    auto_reply_turns_used?: number;
     confidence: string;
     conversation_id: string;
+    handoff_triggered?: boolean;
     kb_hits?: Array<{
         [key: string]: unknown;
     }>;
+    max_auto_reply_turns?: number;
     message_id?: string | null;
     proposal_id?: string | null;
     reply_text?: string | null;
@@ -345,15 +348,20 @@ export type AutoReplyRunResponse = {
 };
 
 /**
- * Per-conversation auto-reply toggle.
+ * Per-conversation auto-reply toggle and per-conversation AI turn cap.
  */
 export type AutoReplySettingRead = {
     ai_auto_reply_enabled: boolean;
+    auto_reply_turns_used?: number;
     conversation_id: string;
+    handoff_reason?: string | null;
+    max_auto_reply_turns?: number;
 };
 
 export type AutoReplySettingUpdate = {
     enabled: boolean;
+    max_auto_reply_turns?: number | null;
+    reset_turn_counter?: boolean;
 };
 
 export type AutomationEvaluationReport = {
@@ -475,6 +483,7 @@ export type BatchShippingLabelSkippedItem = {
 export type BodyPostConversationAttachmentApiV1InboxConversationsConversationIdAttachmentsPost = {
     caption?: string | null;
     file: string;
+    reply_to_message_id?: string | null;
 };
 
 export type BodySubmitReceivablePaymentApiV1FinanceReceivablesRpIdPaymentsPost = {
@@ -776,6 +785,7 @@ export type ChannelAccountRead = {
     bot_username?: string | null;
     channel_type: ChannelType;
     default_ai_auto_reply?: boolean;
+    default_ai_auto_reply_max_turns?: number;
     display_name: string;
     external_account_id: string;
     id: string;
@@ -2023,6 +2033,10 @@ export type MessageContentType = 'text' | 'rich_html' | 'template' | 'media' | '
 
 export type MessageDirection = 'inbound' | 'outbound' | 'internal_note';
 
+export type MessageReactionRequest = {
+    emoji?: string;
+};
+
 export type MessageRead = {
     attachments?: Array<{
         [key: string]: unknown;
@@ -2660,6 +2674,14 @@ export type PaginatedResponseUsageLedgerRead = {
 export type PaginatedResponseVariantRead = {
     has_more: boolean;
     items: Array<VariantRead>;
+    limit: number;
+    offset: number;
+    total: number;
+};
+
+export type PaginatedResponseWhatsAppTemplateRead = {
+    has_more: boolean;
+    items: Array<WhatsAppTemplateRead>;
     limit: number;
     offset: number;
     total: number;
@@ -3616,9 +3638,13 @@ export type SendInboxMessageRequest = {
     body_text?: string | null;
     content_type?: MessageContentType;
     direction?: 'outbound' | 'internal_note';
+    interactive?: {
+        [key: string]: unknown;
+    } | null;
     metadata?: {
         [key: string]: unknown;
     };
+    reply_to_message_id?: string | null;
     target_language?: string | null;
     template_components?: Array<{
         [key: string]: unknown;
@@ -4440,6 +4466,7 @@ export type UnverifiedPrechatLead = {
 
 export type UpdateChannelAiTakeoverRequest = {
     default_ai_auto_reply: boolean;
+    default_ai_auto_reply_max_turns?: number | null;
 };
 
 export type UpdateChannelOwnershipRequest = {
@@ -4654,6 +4681,37 @@ export type WhatsAppDirectConnectRequest = {
     phone_number_id: string;
     visibility_scope?: ('shared' | 'personal') | null;
     waba_id: string;
+};
+
+export type WhatsAppTemplateCreateRequest = {
+    category?: 'UTILITY' | 'MARKETING' | 'AUTHENTICATION';
+    components: Array<{
+        [key: string]: unknown;
+    }>;
+    language?: string;
+    name: string;
+    status?: 'APPROVED' | 'PENDING';
+    submit_to_meta?: boolean;
+};
+
+export type WhatsAppTemplateRead = {
+    category: 'UTILITY' | 'MARKETING' | 'AUTHENTICATION';
+    channel_account_id: string;
+    components?: Array<{
+        [key: string]: unknown;
+    }>;
+    external_template_id?: string | null;
+    id: string;
+    language: string;
+    last_synced_at: string;
+    name: string;
+    rejected_reason?: string | null;
+    status: string;
+};
+
+export type WhatsAppTemplateSyncResponse = {
+    items?: Array<WhatsAppTemplateRead>;
+    synced_count: number;
 };
 
 export type WidgetIdentifyRequest = {
@@ -9169,6 +9227,101 @@ export type ConnectWebLivechatApiV1ChannelsWebLivechatConnectPostResponses = {
 
 export type ConnectWebLivechatApiV1ChannelsWebLivechatConnectPostResponse = ConnectWebLivechatApiV1ChannelsWebLivechatConnectPostResponses[keyof ConnectWebLivechatApiV1ChannelsWebLivechatConnectPostResponses];
 
+export type ListWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesGetData = {
+    body?: never;
+    headers?: {
+        authorization?: string | null;
+    };
+    path: {
+        account_id: string;
+    };
+    query?: {
+        status_filter?: string | null;
+        q?: string | null;
+        limit?: number;
+        offset?: number;
+    };
+    url: '/api/v1/channels/whatsapp/accounts/{account_id}/templates';
+};
+
+export type ListWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesGetError = ListWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesGetErrors[keyof ListWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesGetErrors];
+
+export type ListWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: PaginatedResponseWhatsAppTemplateRead;
+};
+
+export type ListWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesGetResponse = ListWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesGetResponses[keyof ListWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesGetResponses];
+
+export type CreateWhatsappTemplateApiV1ChannelsWhatsappAccountsAccountIdTemplatesPostData = {
+    body: WhatsAppTemplateCreateRequest;
+    headers?: {
+        authorization?: string | null;
+    };
+    path: {
+        account_id: string;
+    };
+    query?: never;
+    url: '/api/v1/channels/whatsapp/accounts/{account_id}/templates';
+};
+
+export type CreateWhatsappTemplateApiV1ChannelsWhatsappAccountsAccountIdTemplatesPostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CreateWhatsappTemplateApiV1ChannelsWhatsappAccountsAccountIdTemplatesPostError = CreateWhatsappTemplateApiV1ChannelsWhatsappAccountsAccountIdTemplatesPostErrors[keyof CreateWhatsappTemplateApiV1ChannelsWhatsappAccountsAccountIdTemplatesPostErrors];
+
+export type CreateWhatsappTemplateApiV1ChannelsWhatsappAccountsAccountIdTemplatesPostResponses = {
+    /**
+     * Successful Response
+     */
+    201: WhatsAppTemplateRead;
+};
+
+export type CreateWhatsappTemplateApiV1ChannelsWhatsappAccountsAccountIdTemplatesPostResponse = CreateWhatsappTemplateApiV1ChannelsWhatsappAccountsAccountIdTemplatesPostResponses[keyof CreateWhatsappTemplateApiV1ChannelsWhatsappAccountsAccountIdTemplatesPostResponses];
+
+export type SyncWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesSyncPostData = {
+    body?: never;
+    headers?: {
+        authorization?: string | null;
+    };
+    path: {
+        account_id: string;
+    };
+    query?: never;
+    url: '/api/v1/channels/whatsapp/accounts/{account_id}/templates/sync';
+};
+
+export type SyncWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesSyncPostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type SyncWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesSyncPostError = SyncWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesSyncPostErrors[keyof SyncWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesSyncPostErrors];
+
+export type SyncWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesSyncPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: WhatsAppTemplateSyncResponse;
+};
+
+export type SyncWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesSyncPostResponse = SyncWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesSyncPostResponses[keyof SyncWhatsappTemplatesApiV1ChannelsWhatsappAccountsAccountIdTemplatesSyncPostResponses];
+
 export type ConnectWhatsappDirectApiV1ChannelsWhatsappConnectPostData = {
     body: WhatsAppDirectConnectRequest;
     headers?: {
@@ -11219,6 +11372,37 @@ export type PostConversationMessageApiV1InboxConversationsConversationIdMessages
 };
 
 export type PostConversationMessageApiV1InboxConversationsConversationIdMessagesPostResponse = PostConversationMessageApiV1InboxConversationsConversationIdMessagesPostResponses[keyof PostConversationMessageApiV1InboxConversationsConversationIdMessagesPostResponses];
+
+export type ReactConversationMessageApiV1InboxConversationsConversationIdMessagesMessageIdReactionsPostData = {
+    body: MessageReactionRequest;
+    headers?: {
+        authorization?: string | null;
+    };
+    path: {
+        conversation_id: string;
+        message_id: string;
+    };
+    query?: never;
+    url: '/api/v1/inbox/conversations/{conversation_id}/messages/{message_id}/reactions';
+};
+
+export type ReactConversationMessageApiV1InboxConversationsConversationIdMessagesMessageIdReactionsPostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ReactConversationMessageApiV1InboxConversationsConversationIdMessagesMessageIdReactionsPostError = ReactConversationMessageApiV1InboxConversationsConversationIdMessagesMessageIdReactionsPostErrors[keyof ReactConversationMessageApiV1InboxConversationsConversationIdMessagesMessageIdReactionsPostErrors];
+
+export type ReactConversationMessageApiV1InboxConversationsConversationIdMessagesMessageIdReactionsPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: MessageRead;
+};
+
+export type ReactConversationMessageApiV1InboxConversationsConversationIdMessagesMessageIdReactionsPostResponse = ReactConversationMessageApiV1InboxConversationsConversationIdMessagesMessageIdReactionsPostResponses[keyof ReactConversationMessageApiV1InboxConversationsConversationIdMessagesMessageIdReactionsPostResponses];
 
 export type StreamInboxEventsApiV1InboxStreamGetData = {
     body?: never;

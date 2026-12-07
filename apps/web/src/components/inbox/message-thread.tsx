@@ -2,10 +2,12 @@
 
 import React, { useState } from "react";
 import {
+  AlertTriangle,
   Clock,
   Download,
   Eye,
   EyeOff,
+  FileText,
   Globe,
   Languages,
   Loader2,
@@ -13,6 +15,7 @@ import {
   MessageSquare,
   PanelRight,
   Pin,
+  Reply,
   StickyNote,
   Tag,
 } from "lucide-react";
@@ -33,9 +36,17 @@ import {
   inboxAttachmentUrl,
   translateBubbleText,
 } from "@/lib/api-client/pack-b-inbox";
-import { useI18n } from "@/lib/i18n";
+import type {
+  MessageReactionItem,
+  MessageReplyToPreview,
+  MetaErrorExplanation,
+  WhatsAppInteractivePayload,
+} from "@/lib/api-client/whatsapp-inbox";
 
 /** 附件投影（契约 attachments 为自由 JSON，后端实际下发这四个字段）。 */
+import { useI18n } from "@/lib/i18n";
+
+const QUICK_REACTION_EMOJIS = ["👍", "❤️", "😂", "🙏", "✅"] as const;
 export interface InboxAttachment {
   filename?: string;
   mime_type?: string;
@@ -48,6 +59,7 @@ export interface InboxMessage {
   id: string;
   conversation_id: string;
   channel_type: ChannelType;
+  external_message_id?: string | null;
   direction: MessageDirection;
   sender_type: MessageSenderType;
   content_type: MessageContentType;
@@ -58,8 +70,14 @@ export interface InboxMessage {
   translated_text_en?: string | null;
   delivery_status: DeliveryStatus;
   source_timestamp: string;
-  /** Pack B：图片 / PDF / 表格附件（缺省即纯文本消息）。 */
+  /** Pack B：图片 / PDF / 音视频附件（缺省即纯文本消息）。 */
   attachments?: InboxAttachment[];
+  reply_to?: MessageReplyToPreview;
+  reactions?: MessageReactionItem[];
+  interactive?: WhatsAppInteractivePayload;
+  error_explanation?: MetaErrorExplanation;
+  template_name?: string | null;
+  template_language?: string | null;
 }
 
 /**
@@ -97,17 +115,42 @@ function isImageAttachment(attachment: InboxAttachment): boolean {
   return /\.(png|jpe?g|gif|webp|bmp|svg|heic)$/i.test(attachment.filename ?? "");
 }
 
+function isAudioAttachment(attachment: InboxAttachment): boolean {
+  if (attachment.mime_type?.startsWith("audio/")) return true;
+  return /\.(ogg|opus|mp3|m4a|aac|amr|wav|webm)$/i.test(attachment.filename ?? "");
+}
+
+function isVideoAttachment(attachment: InboxAttachment): boolean {
+  if (attachment.mime_type?.startsWith("video/")) return true;
+  return /\.(mp4|3gp|mov|m4v)$/i.test(attachment.filename ?? "");
+}
+
+function groupReactions(reactions: readonly MessageReactionItem[] | undefined) {
+  const counts = new Map<string, number>();
+  for (const r of reactions ?? []) {
+    if (!r.emoji) continue;
+    counts.set(r.emoji, (counts.get(r.emoji) ?? 0) + 1);
+  }
+  return Array.from(counts.entries());
+}
+
 export function MessageThread({
   conversation,
   messages,
   onToggleDrawer,
   headerActions,
+  onReplyToMessage,
+  onReactMessage,
 }: {
   conversation: ConversationSummary | null;
   messages: InboxMessage[];
   onToggleDrawer: () => void;
   /** 会话级操作槽（置顶 / 标签管理），由 /inbox 页面注入。 */
   headerActions?: React.ReactNode;
+  /** 点击「引用回复」时的回调。 */
+  onReplyToMessage?: (msg: InboxMessage) => void;
+  /** 点击或切换表情反应时的回调。 */
+  onReactMessage?: (msg: InboxMessage, emoji: string) => void;
 }) {
   const { locale, t, bi } = useI18n();
   const [expandedTranslations, setExpandedTranslations] = useState<Record<string, boolean>>({});
@@ -314,7 +357,94 @@ export function MessageThread({
                   </span>
                 </div>
 
+                {msg.reply_to && (
+                  <div
+                    data-testid={`message-quote-strip-${msg.id}`}
+                    className={`mb-2 rounded-lg border-l-2 px-2 py-1 text-[11px] ${
+                      isOutbound
+                        ? "border-blue-200 bg-white/15 text-blue-50"
+                        : "border-emerald-500 bg-gray-100 text-gray-700 dark:bg-gray-900 dark:text-gray-300"
+                    }`}
+                  >
+                    <p className="font-semibold opacity-80">
+                      {bi("引用回复", "Replying to")} {msg.reply_to.sender_type ?? ""}
+                    </p>
+                    <p className="line-clamp-2 opacity-90">
+                      {msg.reply_to.body_preview || bi("(消息内容)", "(Quoted message)")}
+                    </p>
+                  </div>
+                )}
+
+                {msg.content_type === "template" && msg.template_name && (
+                  <div
+                    data-testid={`message-template-badge-${msg.id}`}
+                    className={`mb-1.5 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                      isOutbound
+                        ? "bg-white/15 text-white"
+                        : "bg-emerald-50 text-emerald-800 dark:bg-emerald-500/15 dark:text-emerald-200"
+                    }`}
+                  >
+                    <FileText className="h-2.5 w-2.5" />
+                    <span>
+                      {msg.template_name} ({msg.template_language || "en_US"})
+                    </span>
+                  </div>
+                )}
+
                 <p className="whitespace-pre-wrap">{msg.body_text}</p>
+
+                {msg.interactive && (
+                  <div
+                    data-testid={`message-interactive-card-${msg.id}`}
+                    className={`mt-2 space-y-1.5 rounded-xl border p-2 text-[11.5px] ${
+                      isOutbound
+                        ? "border-white/25 bg-white/10 text-white"
+                        : "border-gray-200 bg-gray-50 text-gray-800 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
+                    }`}
+                  >
+                    {msg.interactive.header_text && (
+                      <p className="font-bold">{msg.interactive.header_text}</p>
+                    )}
+                    {msg.interactive.type === "button" &&
+                      Array.isArray(msg.interactive.buttons) && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {msg.interactive.buttons.map((b) => (
+                            <span
+                              key={b.id}
+                              className={`rounded-lg border px-2 py-0.5 text-[11px] font-semibold ${
+                                isOutbound
+                                  ? "border-white/30 bg-white/15"
+                                  : "border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-500/30 dark:bg-blue-500/10 dark:text-blue-200"
+                              }`}
+                            >
+                              {b.title}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    {msg.interactive.type === "list" &&
+                      Array.isArray(msg.interactive.sections) && (
+                        <div className="space-y-1 pt-1">
+                          <span className="inline-block rounded bg-black/10 px-1.5 py-0.5 text-[10.5px] font-semibold">
+                            {msg.interactive.button_label || bi("列表选项", "List Menu")}
+                          </span>
+                          {msg.interactive.sections.map((sec, sIdx) => (
+                            <div key={sIdx} className="text-[11px] opacity-90">
+                              <p className="font-semibold">{sec.title}</p>
+                              <ul className="list-inside list-disc">
+                                {sec.rows.map((r) => (
+                                  <li key={r.id}>
+                                    {r.title}
+                                    {r.description ? ` — ${r.description}` : ""}
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                  </div>
+                )}
 
                 {attachments.length > 0 && (
                   <div
@@ -344,6 +474,34 @@ export function MessageThread({
                               className="max-h-52 max-w-[260px] object-cover"
                             />
                           </a>
+                        );
+                      }
+                      if (isAudioAttachment(attachment) && href) {
+                        return (
+                          <div
+                            key={`${msg.id}-attachment-${index}`}
+                            data-testid={`message-attachment-audio-${msg.id}-${index}`}
+                            className="rounded-xl border border-gray-200/70 bg-black/5 p-2 dark:border-gray-700 dark:bg-gray-900/80"
+                          >
+                            <audio controls preload="none" src={href} className="h-8 max-w-[260px]" />
+                            <p className="mt-1 truncate text-[10.5px] opacity-80">{label}</p>
+                          </div>
+                        );
+                      }
+                      if (isVideoAttachment(attachment) && href) {
+                        return (
+                          <div
+                            key={`${msg.id}-attachment-${index}`}
+                            data-testid={`message-attachment-video-${msg.id}-${index}`}
+                            className="overflow-hidden rounded-xl border border-gray-200 bg-black dark:border-gray-700"
+                          >
+                            <video
+                              controls
+                              preload="metadata"
+                              src={href}
+                              className="max-h-52 max-w-[280px]"
+                            />
+                          </div>
                         );
                       }
                       const sizeLabel = formatAttachmentSize(attachment.size_bytes);
@@ -409,7 +567,88 @@ export function MessageThread({
                     <span>{msg.delivery_status}</span>
                   </div>
                 )}
+
+                {msg.error_explanation && (
+                  <div
+                    data-testid={`message-meta-error-${msg.id}`}
+                    className="mt-2 rounded-xl border border-rose-300 bg-rose-50 px-2.5 py-2 text-[11.5px] text-rose-900 dark:border-rose-500/40 dark:bg-rose-950/60 dark:text-rose-100"
+                  >
+                    <div className="flex items-start gap-1.5 font-semibold">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600" />
+                      <span>
+                        {locale === "en"
+                          ? msg.error_explanation.summary_en
+                          : msg.error_explanation.summary_zh}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-2 text-[10px] opacity-80">
+                      {msg.error_explanation.code != null && (
+                        <span>Code {msg.error_explanation.code}</span>
+                      )}
+                      {msg.error_explanation.fbtrace_id && (
+                        <span>fbtrace: {msg.error_explanation.fbtrace_id}</span>
+                      )}
+                      <span>
+                        {msg.error_explanation.retryable
+                          ? bi("可稍后自动重试", "Retryable")
+                          : bi("需修正配置或用模板重发", "Requires action")}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {groupReactions(msg.reactions).length > 0 && (
+                  <div
+                    data-testid={`message-reactions-${msg.id}`}
+                    className="mt-1.5 flex flex-wrap gap-1"
+                  >
+                    {groupReactions(msg.reactions).map(([emoji, count]) => (
+                      <button
+                        key={emoji}
+                        type="button"
+                        onClick={() => onReactMessage?.(msg, emoji)}
+                        className={`inline-flex items-center gap-0.5 rounded-full border px-1.5 py-0.5 text-[11px] font-semibold ${
+                          isOutbound
+                            ? "border-white/30 bg-white/15 text-white hover:bg-white/25"
+                            : "border-gray-200 bg-gray-50 text-gray-800 hover:bg-gray-100 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-200"
+                        }`}
+                      >
+                        <span>{emoji}</span>
+                        {count > 1 && <span className="tabular-nums">{count}</span>}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
+
+              {(onReplyToMessage || onReactMessage) && !isInternalNote && (
+                <div className="mt-1 flex items-center gap-1 text-[10.5px]">
+                  {onReplyToMessage && (
+                    <button
+                      type="button"
+                      data-testid={`reply-to-msg-${msg.id}`}
+                      onClick={() => onReplyToMessage(msg)}
+                      className="inline-flex items-center gap-1 rounded-md border border-gray-200 bg-white px-1.5 py-0.5 font-medium text-gray-600 hover:border-blue-200 hover:text-blue-700 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300"
+                    >
+                      <Reply className="h-2.5 w-2.5" />
+                      <span>{bi("引用回复", "Quote")}</span>
+                    </button>
+                  )}
+                  {onReactMessage &&
+                    QUICK_REACTION_EMOJIS.map((emoji) => (
+                      <button
+                        key={emoji}
+                        type="button"
+                        data-testid={`react-msg-${msg.id}-${emoji}`}
+                        aria-label={bi(`添加表情 ${emoji}`, `React ${emoji}`)}
+                        onClick={() => onReactMessage(msg, emoji)}
+                        className="rounded-md border border-gray-200 bg-white px-1.5 py-0.5 hover:border-blue-200 hover:bg-blue-50 dark:border-gray-700 dark:bg-gray-800"
+                      >
+                        {emoji}
+                      </button>
+                    ))}
+                </div>
+              )}
 
               {isInboundCustomer && msg.body_text.trim().length > 0 && (
                 <div className="mt-1 flex flex-col items-start gap-1">

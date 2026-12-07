@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from erp_core.channels.inbox_schemas import (
     ConversationRead,
     InboxTabFilter,
+    MessageReactionRequest,
     MessageRead,
     SendInboxMessageRequest,
     SendInboxMessageResponse,
@@ -232,8 +233,9 @@ async def post_conversation_attachment(
     file: Annotated[UploadFile, File()],
     principal: Annotated[CurrentPrincipal, Depends(_require_inbox_access)],
     caption: Annotated[str | None, Form(max_length=1024)] = None,
+    reply_to_message_id: Annotated[UUID | None, Form()] = None,
 ) -> SendInboxMessageResponse:
-    """Upload an image/PDF/CSV attachment and deliver it on the conversation's channel."""
+    """Upload an image/PDF/audio/video attachment and deliver it on the conversation's channel."""
     mime_type, content = await _read_attachment_upload(file)
     session_factory = _get_session_factory(request)
     redis = _get_redis(request)
@@ -251,6 +253,7 @@ async def post_conversation_attachment(
                 mime_type=mime_type,
                 content=content,
                 caption=caption,
+                reply_to_message_id=reply_to_message_id,
                 storage=_get_storage(request),
                 outbound_enqueue_fn=enqueue_fn,
             )
@@ -314,6 +317,43 @@ async def get_inbox_attachment(
         "X-Content-Type-Options": "nosniff",
     }
     return Response(content=data, media_type=mime_type, headers=headers)
+
+
+@inbox_router.post(
+    "/conversations/{conversation_id}/messages/{message_id}/reactions",
+    response_model=MessageRead,
+)
+async def react_conversation_message(
+    conversation_id: UUID,
+    message_id: UUID,
+    payload: MessageReactionRequest,
+    request: Request,
+    principal: Annotated[CurrentPrincipal, Depends(_require_inbox_access)],
+) -> MessageRead:
+    """Add, replace, or remove an emoji reaction on an inbox message."""
+    session_factory = _get_session_factory(request)
+    redis = _get_redis(request)
+    wa_transport = getattr(request.app.state, "whatsapp_http_transport", None)
+    service = InboxService()
+    async with tenant_session(session_factory, principal.tenant_id) as session:
+        try:
+            return await service.react_to_message(
+                session=session,
+                redis=redis,
+                tenant_id=principal.tenant_id,
+                principal=principal,
+                conversation_id=conversation_id,
+                message_id=message_id,
+                emoji=payload.emoji,
+                whatsapp_transport=wa_transport,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ConversationAccessDeniedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="ERR_CONVERSATION_ACCESS_DENIED",
+            ) from exc
 
 
 @inbox_router.patch(

@@ -1714,6 +1714,11 @@
             "title": "Action",
             "type": "string"
           },
+          "auto_reply_turns_used": {
+            "default": 0,
+            "title": "Auto Reply Turns Used",
+            "type": "integer"
+          },
           "confidence": {
             "title": "Confidence",
             "type": "string"
@@ -1723,6 +1728,11 @@
             "title": "Conversation Id",
             "type": "string"
           },
+          "handoff_triggered": {
+            "default": false,
+            "title": "Handoff Triggered",
+            "type": "boolean"
+          },
           "kb_hits": {
             "items": {
               "additionalProperties": true,
@@ -1730,6 +1740,11 @@
             },
             "title": "Kb Hits",
             "type": "array"
+          },
+          "max_auto_reply_turns": {
+            "default": 5,
+            "title": "Max Auto Reply Turns",
+            "type": "integer"
           },
           "message_id": {
             "anyOf": [
@@ -1791,16 +1806,37 @@
         "type": "object"
       },
       "AutoReplySettingRead": {
-        "description": "Per-conversation auto-reply toggle.",
+        "description": "Per-conversation auto-reply toggle and per-conversation AI turn cap.",
         "properties": {
           "ai_auto_reply_enabled": {
             "title": "Ai Auto Reply Enabled",
             "type": "boolean"
           },
+          "auto_reply_turns_used": {
+            "default": 0,
+            "title": "Auto Reply Turns Used",
+            "type": "integer"
+          },
           "conversation_id": {
             "format": "uuid",
             "title": "Conversation Id",
             "type": "string"
+          },
+          "handoff_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Handoff Reason"
+          },
+          "max_auto_reply_turns": {
+            "default": 5,
+            "title": "Max Auto Reply Turns",
+            "type": "integer"
           }
         },
         "required": [
@@ -1814,6 +1850,24 @@
         "properties": {
           "enabled": {
             "title": "Enabled",
+            "type": "boolean"
+          },
+          "max_auto_reply_turns": {
+            "anyOf": [
+              {
+                "maximum": 100.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Auto Reply Turns"
+          },
+          "reset_turn_counter": {
+            "default": false,
+            "title": "Reset Turn Counter",
             "type": "boolean"
           }
         },
@@ -2436,6 +2490,18 @@
             "contentMediaType": "application/octet-stream",
             "title": "File",
             "type": "string"
+          },
+          "reply_to_message_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reply To Message Id"
           }
         },
         "required": [
@@ -4073,6 +4139,11 @@
             "default": false,
             "title": "Default Ai Auto Reply",
             "type": "boolean"
+          },
+          "default_ai_auto_reply_max_turns": {
+            "default": 5,
+            "title": "Default Ai Auto Reply Max Turns",
+            "type": "integer"
           },
           "display_name": {
             "title": "Display Name",
@@ -10814,6 +10885,18 @@
         "title": "MessageDirection",
         "type": "string"
       },
+      "MessageReactionRequest": {
+        "properties": {
+          "emoji": {
+            "default": "",
+            "maxLength": 16,
+            "title": "Emoji",
+            "type": "string"
+          }
+        },
+        "title": "MessageReactionRequest",
+        "type": "object"
+      },
       "MessageRead": {
         "properties": {
           "attachments": {
@@ -14243,6 +14326,42 @@
           "has_more"
         ],
         "title": "PaginatedResponse[VariantRead]",
+        "type": "object"
+      },
+      "PaginatedResponse_WhatsAppTemplateRead_": {
+        "properties": {
+          "has_more": {
+            "title": "Has More",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/WhatsAppTemplateRead"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "limit": {
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "title": "Offset",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "limit",
+          "offset",
+          "has_more"
+        ],
+        "title": "PaginatedResponse[WhatsAppTemplateRead]",
         "type": "object"
       },
       "PatrolAlertItem": {
@@ -19303,10 +19422,34 @@
             "title": "Direction",
             "type": "string"
           },
+          "interactive": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interactive"
+          },
           "metadata": {
             "additionalProperties": true,
             "title": "Metadata",
             "type": "object"
+          },
+          "reply_to_message_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reply To Message Id"
           },
           "target_language": {
             "anyOf": [
@@ -23905,6 +24048,19 @@
           "default_ai_auto_reply": {
             "title": "Default Ai Auto Reply",
             "type": "boolean"
+          },
+          "default_ai_auto_reply_max_turns": {
+            "anyOf": [
+              {
+                "maximum": 100.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Ai Auto Reply Max Turns"
           }
         },
         "required": [
@@ -25191,6 +25347,163 @@
           "access_token"
         ],
         "title": "WhatsAppDirectConnectRequest",
+        "type": "object"
+      },
+      "WhatsAppTemplateCreateRequest": {
+        "properties": {
+          "category": {
+            "default": "UTILITY",
+            "enum": [
+              "UTILITY",
+              "MARKETING",
+              "AUTHENTICATION"
+            ],
+            "title": "Category",
+            "type": "string"
+          },
+          "components": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "minItems": 1,
+            "title": "Components",
+            "type": "array"
+          },
+          "language": {
+            "default": "en_US",
+            "maxLength": 20,
+            "minLength": 2,
+            "title": "Language",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "status": {
+            "default": "APPROVED",
+            "enum": [
+              "APPROVED",
+              "PENDING"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "submit_to_meta": {
+            "default": false,
+            "title": "Submit To Meta",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "components"
+        ],
+        "title": "WhatsAppTemplateCreateRequest",
+        "type": "object"
+      },
+      "WhatsAppTemplateRead": {
+        "properties": {
+          "category": {
+            "enum": [
+              "UTILITY",
+              "MARKETING",
+              "AUTHENTICATION"
+            ],
+            "title": "Category",
+            "type": "string"
+          },
+          "channel_account_id": {
+            "format": "uuid",
+            "title": "Channel Account Id",
+            "type": "string"
+          },
+          "components": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Components",
+            "type": "array"
+          },
+          "external_template_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Template Id"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "language": {
+            "title": "Language",
+            "type": "string"
+          },
+          "last_synced_at": {
+            "format": "date-time",
+            "title": "Last Synced At",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "rejected_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rejected Reason"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "channel_account_id",
+          "name",
+          "language",
+          "category",
+          "status",
+          "last_synced_at"
+        ],
+        "title": "WhatsAppTemplateRead",
+        "type": "object"
+      },
+      "WhatsAppTemplateSyncResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/WhatsAppTemplateRead"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "synced_count": {
+            "title": "Synced Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "synced_count"
+        ],
+        "title": "WhatsAppTemplateSyncResponse",
         "type": "object"
       },
       "WidgetIdentifyRequest": {
@@ -35334,6 +35647,246 @@
         ]
       }
     },
+    "/api/v1/channels/whatsapp/accounts/{account_id}/templates": {
+      "get": {
+        "operationId": "list_whatsapp_templates_api_v1_channels_whatsapp_accounts__account_id__templates_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Account Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status_filter",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status Filter"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaginatedResponse_WhatsAppTemplateRead_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Whatsapp Templates",
+        "tags": [
+          "whatsapp"
+        ]
+      },
+      "post": {
+        "operationId": "create_whatsapp_template_api_v1_channels_whatsapp_accounts__account_id__templates_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Account Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WhatsAppTemplateCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WhatsAppTemplateRead"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Whatsapp Template",
+        "tags": [
+          "whatsapp"
+        ]
+      }
+    },
+    "/api/v1/channels/whatsapp/accounts/{account_id}/templates/sync": {
+      "post": {
+        "operationId": "sync_whatsapp_templates_api_v1_channels_whatsapp_accounts__account_id__templates_sync_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Account Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WhatsAppTemplateSyncResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sync Whatsapp Templates",
+        "tags": [
+          "whatsapp"
+        ]
+      }
+    },
     "/api/v1/channels/whatsapp/connect": {
       "post": {
         "description": "Direct Token Quick-Connect for WhatsApp Cloud API and Coexistence numbers.\n\nSales roles may self-bind a personal Coexistence number (their own business handset),\nwhile official Cloud API onboarding stays admin-only. The access token only ever lands\nin the envelope-encrypted credential vault, never in ``config``, logs, or the response.",
@@ -40268,7 +40821,7 @@
     },
     "/api/v1/inbox/conversations/{conversation_id}/attachments": {
       "post": {
-        "description": "Upload an image/PDF/CSV attachment and deliver it on the conversation's channel.",
+        "description": "Upload an image/PDF/audio/video attachment and deliver it on the conversation's channel.",
         "operationId": "post_conversation_attachment_api_v1_inbox_conversations__conversation_id__attachments_post",
         "parameters": [
           {
@@ -40490,6 +41043,86 @@
           }
         },
         "summary": "Post Conversation Message",
+        "tags": [
+          "inbox"
+        ]
+      }
+    },
+    "/api/v1/inbox/conversations/{conversation_id}/messages/{message_id}/reactions": {
+      "post": {
+        "description": "Add, replace, or remove an emoji reaction on an inbox message.",
+        "operationId": "react_conversation_message_api_v1_inbox_conversations__conversation_id__messages__message_id__reactions_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "conversation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Conversation Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Message Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MessageReactionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageRead"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "React Conversation Message",
         "tags": [
           "inbox"
         ]

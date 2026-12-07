@@ -82,6 +82,8 @@ async def update_auto_reply_setting(
         principal,
         conversation_id,
         body.enabled,
+        max_auto_reply_turns=body.max_auto_reply_turns,
+        reset_turn_counter=body.reset_turn_counter,
         ip_address=ip_address,
         user_agent=user_agent,
     )
