@@ -17,6 +17,7 @@ from taskiq_redis import RedisStreamBroker
 from erp_core.channels.adapters.base import (
     AdapterRegistry,
     NormalizedInboundEvent,
+    NormalizedReactionEvent,
     NormalizedStatusEvent,
     NormalizedWebhookBatch,
     OutboundMessageRequest,
@@ -229,6 +230,13 @@ def filter_webhook_batch_for_row(
             continue
         status_events.append(status_event)
 
+    reactions: list[NormalizedReactionEvent] = []
+    for reaction_ev in batch.reactions:
+        event_account = (reaction_ev.external_account_id or "").strip()
+        if expected_account and event_account and event_account != expected_account:
+            continue
+        reactions.append(reaction_ev)
+
     if expected_event:
         matching_inbound = [
             event for event in inbound_events if event.external_message_id == expected_event
@@ -243,10 +251,18 @@ def filter_webhook_batch_for_row(
         ]
         if matching_status:
             status_events = matching_status
+        matching_reactions = [
+            reaction_ev
+            for reaction_ev in reactions
+            if reaction_ev.external_event_id == expected_event
+        ]
+        if matching_reactions:
+            reactions = matching_reactions
 
     return NormalizedWebhookBatch(
         inbound_events=inbound_events,
         status_events=status_events,
+        reactions=reactions,
         account_updates=list(batch.account_updates),
     )
 
@@ -467,7 +483,11 @@ async def _persist_inbound_event(
                     "SELECT owner_user_id, visibility_scope, "
                     "CASE WHEN jsonb_typeof(config->'default_ai_auto_reply') = 'boolean' "
                     "THEN (config->>'default_ai_auto_reply')::boolean "
-                    "ELSE false END AS default_ai_auto_reply "
+                    "ELSE false END AS default_ai_auto_reply, "
+                    "CASE WHEN jsonb_typeof(config->'default_ai_auto_reply_max_turns') = 'number' "
+                    "THEN LEAST(100, GREATEST(0, "
+                    "(config->>'default_ai_auto_reply_max_turns')::int)) "
+                    "ELSE 5 END AS default_ai_auto_reply_max_turns "
                     "FROM channel_accounts WHERE tenant_id = :tid AND id = :aid"
                 ),
                 {"tid": tenant_id, "aid": channel_account_id},
@@ -481,6 +501,11 @@ async def _persist_inbound_event(
     )
     default_ai_auto_reply: bool = (
         bool(account_owner["default_ai_auto_reply"]) if account_owner is not None else False
+    )
+    default_ai_max_turns: int = (
+        int(account_owner["default_ai_auto_reply_max_turns"])
+        if account_owner is not None
+        else 5
     )
 
     # Link B2B company if inquiry parser extracted one
@@ -549,12 +574,13 @@ async def _persist_inbound_event(
                 "INSERT INTO conversations ("
                 "id, tenant_id, customer_id, channel_account_id, channel_type, external_thread_id, "
                 "subject, conversation_mode, status, assigned_user_id, ai_auto_reply_enabled, "
-                "csw_expires_at, fep_expires_at, ctwa_clid, "
+                "ai_auto_reply_max_turns, csw_expires_at, fep_expires_at, ctwa_clid, "
                 "human_agent_window_expires_at, "
                 "last_inbound_at, last_message_preview, unread_count, updated_at"
                 ") VALUES ("
                 ":id, :tid, :cid, :aid, :ctype, :thread, :subj, :mode, :status, :assignee, "
-                ":ai_auto_reply, :csw, :fep, :ctwa, :human, :last_in, :preview, :unread, now()"
+                ":ai_auto_reply, :ai_max_turns, :csw, :fep, :ctwa, :human, "
+                ":last_in, :preview, :unread, now()"
                 ")"
             ),
             {
@@ -569,6 +595,7 @@ async def _persist_inbound_event(
                 "status": ConversationStatus.OPEN.value,
                 "assignee": owner_user_id,
                 "ai_auto_reply": default_ai_auto_reply,
+                "ai_max_turns": default_ai_max_turns,
                 "csw": csw_until,
                 "fep": fep_until,
                 "ctwa": event.ctwa_clid,
@@ -612,6 +639,38 @@ async def _persist_inbound_event(
             },
         )
 
+    event_meta = dict(event.channel_metadata or {})
+    reply_ext_id = event_meta.get("reply_to_external_message_id")
+    if isinstance(reply_ext_id, str) and reply_ext_id.strip():
+        quoted_row = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT id, external_message_id, sender_type, body_text "
+                        "FROM messages WHERE tenant_id = :tid AND conversation_id = :cid "
+                        "AND external_message_id = :emid LIMIT 1"
+                    ),
+                    {"tid": tenant_id, "cid": conv_id, "emid": reply_ext_id.strip()},
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if quoted_row is not None:
+            event_meta["reply_to"] = {
+                "message_id": str(quoted_row["id"]),
+                "external_message_id": str(quoted_row["external_message_id"] or reply_ext_id),
+                "sender_type": str(quoted_row["sender_type"]),
+                "body_preview": str(quoted_row["body_text"] or "")[:120],
+            }
+        else:
+            event_meta["reply_to"] = {
+                "message_id": None,
+                "external_message_id": reply_ext_id.strip(),
+                "sender_type": None,
+                "body_preview": "",
+            }
+
     msg_id = uuid.uuid4()
     inserted_msg_id = (
         await session.execute(
@@ -649,7 +708,7 @@ async def _persist_inbound_event(
                 "btext": event.body_text,
                 "bhtml": event.body_sanitized_html,
                 "att": json.dumps([a.model_dump(mode="json") for a in event.attachments]),
-                "meta": json.dumps(event.channel_metadata),
+                "meta": json.dumps(event_meta),
                 "dstat": DeliveryStatus.DELIVERED.value,
                 "ts": event.source_timestamp,
             },
@@ -733,13 +792,17 @@ async def _apply_status_event(
         return None
 
     target_id = cast(uuid.UUID, target["id"])
-    receipt_metadata = json.dumps(
-        {
-            "status_error_code": status_event.error_code,
-            "status_error_message": status_event.error_message,
-            "pricing": status_event.pricing_metadata,
-        }
-    )
+    meta_dict: dict[str, Any] = {
+        "status_error_code": status_event.error_code,
+        "status_error_message": status_event.error_message,
+        "pricing": status_event.pricing_metadata,
+    }
+    if (
+        isinstance(status_event.pricing_metadata, dict)
+        and "error_explanation" in status_event.pricing_metadata
+    ):
+        meta_dict["error_explanation"] = status_event.pricing_metadata["error_explanation"]
+    receipt_metadata = json.dumps(meta_dict)
     current_status = str(target["delivery_status"])
     incoming_status = status_event.delivery_status.value
     if not can_transition_delivery_status(current_status, incoming_status):
@@ -775,6 +838,66 @@ async def _apply_status_event(
         },
     )
     return target_id
+
+
+async def _apply_reaction_event(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    reaction: NormalizedReactionEvent,
+) -> tuple[uuid.UUID, uuid.UUID] | None:
+    """Persist an inbound WhatsApp reaction onto the target message's channel_metadata."""
+    target = (
+        (
+            await session.execute(
+                text(
+                    "SELECT id, conversation_id, channel_metadata FROM messages "
+                    "WHERE tenant_id = :tid AND external_message_id = :emid "
+                    "LIMIT 1 FOR UPDATE"
+                ),
+                {"tid": tenant_id, "emid": reaction.target_external_message_id},
+            )
+        )
+        .mappings()
+        .first()
+    )
+    if target is None:
+        return None
+    meta = dict(target["channel_metadata"] or {})
+    existing_raw = meta.get("reactions")
+    reactions_list: list[dict[str, Any]] = (
+        [dict(item) for item in existing_raw if isinstance(item, dict)]
+        if isinstance(existing_raw, list)
+        else []
+    )
+    filtered = [
+        item
+        for item in reactions_list
+        if not (
+            item.get("actor_type") == "customer"
+            and item.get("actor_id") == reaction.sender_identity_value
+        )
+    ]
+    emoji = (reaction.emoji or "").strip()
+    if emoji:
+        filtered.append(
+            {
+                "emoji": emoji,
+                "actor_type": "customer",
+                "actor_id": reaction.sender_identity_value,
+                "updated_at": reaction.timestamp.isoformat(),
+            }
+        )
+    meta["reactions"] = filtered
+    msg_id = cast(uuid.UUID, target["id"])
+    conv_id = cast(uuid.UUID, target["conversation_id"])
+    await session.execute(
+        text(
+            "UPDATE messages SET channel_metadata = CAST(:meta AS jsonb) "
+            "WHERE tenant_id = :tid AND id = :mid"
+        ),
+        {"tid": tenant_id, "mid": msg_id, "meta": json.dumps(meta)},
+    )
+    return msg_id, conv_id
 
 
 async def _move_to_dlq(
@@ -1135,6 +1258,46 @@ async def process_raw_webhook_event(
                     event=inbound,
                 )
                 if msg_id is not None:
+                    if (
+                        inbound.attachments
+                        and any(att.external_media_id for att in inbound.attachments)
+                        and hasattr(adapter, "mirror_inbound_attachments")
+                    ):
+                        try:
+                            acct_creds = await _load_account_credentials(
+                                t_sess,
+                                EnvelopeCryptoService(get_settings()),
+                                tenant_id,
+                                channel_account_id,
+                            )
+                            access_token = str(acct_creds.get("access_token") or "")
+                            if access_token:
+                                dumped_atts = [
+                                    att.model_dump(mode="json") for att in inbound.attachments
+                                ]
+                                mirrored_atts = await adapter.mirror_inbound_attachments(
+                                    tenant_id=tenant_id,
+                                    message_id=msg_id,
+                                    attachments=dumped_atts,
+                                    access_token=access_token,
+                                )
+                                await t_sess.execute(
+                                    text(
+                                        "UPDATE messages SET attachments = CAST(:att AS jsonb) "
+                                        "WHERE tenant_id = :tid AND id = :mid"
+                                    ),
+                                    {
+                                        "tid": tenant_id,
+                                        "mid": msg_id,
+                                        "att": json.dumps(mirrored_atts),
+                                    },
+                                )
+                        except Exception:  # noqa: BLE001 - webhook durability outranks media mirror
+                            logger.warning(
+                                "whatsapp media mirroring skipped for message %s",
+                                msg_id,
+                                exc_info=True,
+                            )
                     scope_row = (
                         (
                             await t_sess.execute(
@@ -1190,6 +1353,21 @@ async def process_raw_webhook_event(
                             "message_id": str(updated_msg_id),
                             "delivery_status": status_ev.delivery_status.value,
                             **status_scope,
+                        }
+                    )
+
+            for reaction_ev in batch.reactions:
+                reaction_target = await _apply_reaction_event(t_sess, tenant_id, reaction_ev)
+                if reaction_target is not None:
+                    r_msg_id, r_conv_id = reaction_target
+                    r_scope = await _load_message_event_scope(t_sess, tenant_id, r_msg_id)
+                    published_events.append(
+                        {
+                            "event": "message.reaction_updated",
+                            "conversation_id": str(r_conv_id),
+                            "message_id": str(r_msg_id),
+                            "emoji": reaction_ev.emoji,
+                            **r_scope,
                         }
                     )
 
@@ -1618,12 +1796,13 @@ async def run_webhook_worker_loop(
             continue
 
 
-async def _load_outbound_credentials(
+async def _load_account_credentials(
     session: AsyncSession,
     crypto_service: EnvelopeCryptoService,
-    request_payload: OutboundMessageRequest,
+    tenant_id: uuid.UUID,
+    channel_account_id: uuid.UUID,
 ) -> dict[str, Any]:
-    """Decrypt the newest channel credential bundle for one outbound send."""
+    """Decrypt the newest channel credential bundle for one channel account."""
     cred_row = (
         await session.execute(
             text(
@@ -1633,8 +1812,8 @@ async def _load_outbound_credentials(
                 "ORDER BY updated_at DESC LIMIT 1"
             ),
             {
-                "tid": request_payload.tenant_id,
-                "aid": request_payload.channel_account_id,
+                "tid": tenant_id,
+                "aid": channel_account_id,
             },
         )
     ).mappings().first()
@@ -1642,8 +1821,8 @@ async def _load_outbound_credentials(
         return {}
     decrypted = await crypto_service.decrypt_secret(
         session=session,
-        tenant_id=request_payload.tenant_id,
-        account_id=request_payload.channel_account_id,
+        tenant_id=tenant_id,
+        account_id=channel_account_id,
         cred_type=str(cred_row["credential_type"]),
         ciphertext=bytes(cred_row["ciphertext"]),
         nonce=bytes(cred_row["nonce"]),
@@ -1655,6 +1834,20 @@ async def _load_outbound_credentials(
     except json.JSONDecodeError:
         return {"access_token": decrypted}
     return parsed if isinstance(parsed, dict) else {"access_token": decrypted}
+
+
+async def _load_outbound_credentials(
+    session: AsyncSession,
+    crypto_service: EnvelopeCryptoService,
+    request_payload: OutboundMessageRequest,
+) -> dict[str, Any]:
+    """Decrypt the newest channel credential bundle for one outbound send."""
+    return await _load_account_credentials(
+        session,
+        crypto_service,
+        request_payload.tenant_id,
+        request_payload.channel_account_id,
+    )
 
 
 async def _lock_outbound_delivery_status(
@@ -1849,6 +2042,11 @@ async def send_outbound_message(
                             {
                                 "error_code": result.error_code,
                                 "error_message": result.error_message,
+                                **(
+                                    {"error_explanation": result.error_explanation}
+                                    if result.error_explanation
+                                    else {}
+                                ),
                             }
                         ),
                     },

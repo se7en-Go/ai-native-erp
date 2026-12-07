@@ -27,6 +27,7 @@ export interface ConversationSummary {
   unread_count: number;
   sla_due_at?: string | null;
   csw_expires_at?: string | null;
+  fep_expires_at?: string | null;
   human_agent_window_expires_at?: string | null;
   last_message_preview: string;
   updated_at: string;

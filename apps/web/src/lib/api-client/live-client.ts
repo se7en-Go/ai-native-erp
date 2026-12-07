@@ -387,6 +387,7 @@ export interface ChannelAccountApiItem {
   visibility_scope?: ChannelVisibilityScope | null;
   bot_username?: string | null;
   default_ai_auto_reply?: boolean;
+  default_ai_auto_reply_max_turns?: number;
 }
 
 /** 工作区成员（业务员）账号，对应 GET /tenants/memberships。 */
@@ -597,6 +598,10 @@ export function mapChannelAccount(row: ChannelAccountRow): ChannelAccountApiItem
     visibility_scope: optionalVisibilityScope(raw.visibility_scope),
     bot_username: optionalString(raw.bot_username),
     default_ai_auto_reply: raw.default_ai_auto_reply === true,
+    default_ai_auto_reply_max_turns:
+      typeof raw.default_ai_auto_reply_max_turns === "number"
+        ? raw.default_ai_auto_reply_max_turns
+        : 5,
   };
 }
 
@@ -616,6 +621,7 @@ export function mapConversation(c: ConversationRead): ConversationSummary {
     unread_count: c.unread_count,
     sla_due_at: c.sla_due_at,
     csw_expires_at: c.csw_expires_at,
+    fep_expires_at: c.fep_expires_at ?? null,
     human_agent_window_expires_at: c.human_agent_window_expires_at,
     last_message_preview: c.last_message_preview ?? "",
     updated_at: c.updated_at,
@@ -643,10 +649,38 @@ export function mapInboxMessage(m: MessageRead): InboxMessage {
       : {};
   const translation = (lang: string): string | undefined =>
     typeof translations[lang] === "string" ? (translations[lang] as string) : undefined;
+  const rawReactions = Array.isArray(meta.reactions)
+    ? (meta.reactions as Array<Record<string, unknown>>)
+        .filter((item) => item && typeof item.emoji === "string" && item.emoji.length > 0)
+        .map((item) => ({
+          emoji: String(item.emoji),
+          actor_type: typeof item.actor_type === "string" ? item.actor_type : "customer",
+          actor_id: typeof item.actor_id === "string" ? item.actor_id : "",
+          reacted_at: typeof item.reacted_at === "string" ? item.reacted_at : undefined,
+        }))
+    : undefined;
+  const rawReplyTo =
+    meta.reply_to && typeof meta.reply_to === "object"
+      ? (meta.reply_to as Record<string, unknown>)
+      : null;
+  const replyTo = rawReplyTo
+    ? {
+        message_id: typeof rawReplyTo.message_id === "string" ? rawReplyTo.message_id : undefined,
+        external_message_id:
+          typeof rawReplyTo.external_message_id === "string"
+            ? rawReplyTo.external_message_id
+            : undefined,
+        body_preview:
+          typeof rawReplyTo.body_preview === "string" ? rawReplyTo.body_preview : undefined,
+        sender_type:
+          typeof rawReplyTo.sender_type === "string" ? rawReplyTo.sender_type : undefined,
+      }
+    : undefined;
   return {
     id: m.id,
     conversation_id: m.conversation_id,
     channel_type: m.channel_type as ChannelType,
+    external_message_id: m.external_message_id ?? null,
     direction: m.direction as MessageDirection,
     sender_type: m.sender_type as MessageSenderType,
     content_type: m.content_type as MessageContentType,
@@ -658,6 +692,19 @@ export function mapInboxMessage(m: MessageRead): InboxMessage {
       typeof meta.detected_language === "string" ? meta.detected_language : undefined,
     translated_text_en: translation("en"),
     translated_text_zh: translation("zh"),
+    reply_to: replyTo,
+    reactions: rawReactions,
+    interactive:
+      meta.interactive && typeof meta.interactive === "object"
+        ? (meta.interactive as InboxMessage["interactive"])
+        : undefined,
+    error_explanation:
+      meta.error_explanation && typeof meta.error_explanation === "object"
+        ? (meta.error_explanation as InboxMessage["error_explanation"])
+        : undefined,
+    template_name: typeof meta.template_name === "string" ? meta.template_name : null,
+    template_language:
+      typeof meta.template_language === "string" ? meta.template_language : null,
   };
 }
 
@@ -1049,6 +1096,11 @@ export async function sendConversationMessage(
     body_text: string;
     target_language?: string;
     translate_before_send?: boolean;
+    template_name?: string;
+    template_language?: string;
+    template_components?: Array<Record<string, unknown>>;
+    reply_to_message_id?: string | null;
+    interactive?: Record<string, unknown> | null;
   },
 ) {
   return unwrap(
@@ -1061,6 +1113,11 @@ export async function sendConversationMessage(
         body_text: body.body_text,
         target_language: body.target_language ?? null,
         translate_before_send: body.translate_before_send ?? false,
+        template_name: body.template_name ?? null,
+        template_language: body.template_language ?? null,
+        template_components: body.template_components ?? [],
+        reply_to_message_id: body.reply_to_message_id ?? null,
+        interactive: body.interactive ?? null,
       },
     }),
   );
@@ -1890,14 +1947,19 @@ export async function updateChannelOwnership(
 export async function updateChannelAiTakeover(
   accountId: string,
   defaultAiAutoReply: boolean,
+  defaultAiAutoReplyMaxTurns?: number,
 ): Promise<ChannelAccountApiItem> {
+  const payload: Record<string, unknown> = {
+    default_ai_auto_reply: defaultAiAutoReply,
+  };
+  if (typeof defaultAiAutoReplyMaxTurns === "number") {
+    payload.default_ai_auto_reply_max_turns = defaultAiAutoReplyMaxTurns;
+  }
   const row = await bffFetch<ChannelAccountRow>(
     `/v1/channels/accounts/${encodeURIComponent(accountId)}/ai-takeover`,
     {
       method: "PATCH",
-      body: JSON.stringify({
-        default_ai_auto_reply: defaultAiAutoReply,
-      }),
+      body: JSON.stringify(payload),
     },
   );
   return mapChannelAccount(row);

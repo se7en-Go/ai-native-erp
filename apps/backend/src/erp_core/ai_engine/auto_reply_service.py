@@ -76,14 +76,19 @@ _MAX_KB_SNIPPET = 240
 
 
 class AutoReplySettingRead(BaseModel):
-    """Per-conversation auto-reply toggle."""
+    """Per-conversation auto-reply toggle and per-conversation AI turn cap."""
 
     conversation_id: UUID
     ai_auto_reply_enabled: bool
+    max_auto_reply_turns: int = 5
+    auto_reply_turns_used: int = 0
+    handoff_reason: str | None = None
 
 
 class AutoReplySettingUpdate(BaseModel):
     enabled: bool
+    max_auto_reply_turns: int | None = Field(default=None, ge=0, le=100)
+    reset_turn_counter: bool = False
 
 
 class AutoReplyRunRequest(BaseModel):
@@ -101,6 +106,9 @@ class AutoReplyRunResponse(BaseModel):
     tool_evidence: list[dict[str, Any]] = Field(default_factory=list)
     risk_flags: list[str] = Field(default_factory=list)
     confidence: Decimal
+    handoff_triggered: bool = False
+    auto_reply_turns_used: int = 0
+    max_auto_reply_turns: int = 5
 
 
 class ProfileExtractionRequest(BaseModel):
@@ -1303,6 +1311,128 @@ class AutoReplyService:
             raise _conversation_not_found(conversation_id)
         return bool(value)
 
+    async def _load_auto_reply_turn_state(
+        self, session: AsyncSession, tenant_id: UUID, conversation_id: UUID
+    ) -> tuple[int, int, str | None]:
+        """Read per-conversation turn cap state (defaults cleanly for offline unit stubs)."""
+        try:
+            row = (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT ai_auto_reply_max_turns, ai_auto_reply_turns_used, "
+                            "ai_auto_reply_handoff_reason "
+                            "FROM conversations WHERE tenant_id = :tid AND id = :cid"
+                        ),
+                        {"tid": tenant_id, "cid": conversation_id},
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+        except Exception:  # noqa: BLE001 - offline unit test stubs have no DB session
+            return (5, 0, None)
+        if row is None:
+            return (5, 0, None)
+        raw_max = row.get("ai_auto_reply_max_turns")
+        raw_used = row.get("ai_auto_reply_turns_used")
+        max_turns = int(raw_max) if raw_max is not None else 5
+        turns_used = int(raw_used) if raw_used is not None else 0
+        raw_reason = row.get("ai_auto_reply_handoff_reason")
+        reason = str(raw_reason) if raw_reason else None
+        return (max_turns, turns_used, reason)
+
+    async def _record_auto_reply_turn_and_maybe_handoff(
+        self,
+        session: AsyncSession,
+        principal: CurrentPrincipal,
+        conversation_id: UUID,
+    ) -> tuple[int, int, bool]:
+        """Increment AI turn count after an auto-sent reply and pause if cap is reached."""
+        try:
+            row = (
+                (
+                    await session.execute(
+                        text(
+                            "UPDATE conversations SET "
+                            "ai_auto_reply_turns_used = ai_auto_reply_turns_used + 1, "
+                            "ai_auto_reply_enabled = CASE "
+                            "  WHEN ai_auto_reply_max_turns > 0 "
+                            "   AND (ai_auto_reply_turns_used + 1) >= ai_auto_reply_max_turns "
+                            "  THEN false ELSE ai_auto_reply_enabled END, "
+                            "status = CASE "
+                            "  WHEN ai_auto_reply_max_turns > 0 "
+                            "   AND (ai_auto_reply_turns_used + 1) >= ai_auto_reply_max_turns "
+                            "   AND status = 'open' "
+                            "  THEN 'pending_human' ELSE status END, "
+                            "ai_auto_reply_handoff_reason = CASE "
+                            "  WHEN ai_auto_reply_max_turns > 0 "
+                            "   AND (ai_auto_reply_turns_used + 1) >= ai_auto_reply_max_turns "
+                            "  THEN 'max_turns_reached' ELSE ai_auto_reply_handoff_reason END, "
+                            "updated_at = now() "
+                            "WHERE tenant_id = :tid AND id = :cid "
+                            "RETURNING ai_auto_reply_turns_used, ai_auto_reply_max_turns, "
+                            "ai_auto_reply_handoff_reason"
+                        ),
+                        {"tid": principal.tenant_id, "cid": conversation_id},
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+        except Exception:  # noqa: BLE001
+            return (0, 5, False)
+        if row is None:
+            return (0, 5, False)
+        used = int(row["ai_auto_reply_turns_used"])
+        cap = int(row["ai_auto_reply_max_turns"])
+        handoff = cap > 0 and used >= cap
+        if handoff:
+            await self._record_audit(
+                session,
+                principal,
+                "ai.auto_reply.handoff_max_turns",
+                conversation_id,
+                after_state={
+                    "turns_used": used,
+                    "max_turns": cap,
+                    "reason": "max_turns_reached",
+                },
+            )
+        return (used, cap, handoff)
+
+    async def _force_handoff_max_turns(
+        self,
+        session: AsyncSession,
+        principal: CurrentPrincipal,
+        conversation_id: UUID,
+    ) -> tuple[int, int]:
+        try:
+            row = (
+                (
+                    await session.execute(
+                        text(
+                            "UPDATE conversations SET "
+                            "ai_auto_reply_enabled = false, "
+                            "status = CASE WHEN status = 'open' THEN 'pending_human' "
+                            "ELSE status END, "
+                            "ai_auto_reply_handoff_reason = 'max_turns_reached', "
+                            "updated_at = now() "
+                            "WHERE tenant_id = :tid AND id = :cid "
+                            "RETURNING ai_auto_reply_turns_used, ai_auto_reply_max_turns"
+                        ),
+                        {"tid": principal.tenant_id, "cid": conversation_id},
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if row is not None:
+                return int(row["ai_auto_reply_turns_used"]), int(row["ai_auto_reply_max_turns"])
+        except Exception:  # noqa: BLE001
+            pass
+        return (0, 5)
+
     async def _recent_messages(
         self, session: AsyncSession, tenant_id: UUID, conversation_id: UUID
     ) -> list[RecentMessage]:
@@ -1330,7 +1460,16 @@ class AutoReplyService:
         conversation = await self.load_conversation(session, principal.tenant_id, conversation_id)
         self.assert_visibility(principal, conversation)
         enabled = await self._load_auto_reply_flag(session, principal.tenant_id, conversation_id)
-        return AutoReplySettingRead(conversation_id=conversation.id, ai_auto_reply_enabled=enabled)
+        max_turns, turns_used, handoff_reason = await self._load_auto_reply_turn_state(
+            session, principal.tenant_id, conversation_id
+        )
+        return AutoReplySettingRead(
+            conversation_id=conversation.id,
+            ai_auto_reply_enabled=enabled,
+            max_auto_reply_turns=max_turns,
+            auto_reply_turns_used=turns_used,
+            handoff_reason=handoff_reason,
+        )
 
     async def update_setting(
         self,
@@ -1339,23 +1478,59 @@ class AutoReplyService:
         conversation_id: UUID,
         enabled: bool,
         *,
+        max_auto_reply_turns: int | None = None,
+        reset_turn_counter: bool = False,
         ip_address: str | None = None,
         user_agent: str | None = None,
     ) -> AutoReplySettingRead:
         conversation = await self.load_conversation(session, principal.tenant_id, conversation_id)
         self.assert_visibility(principal, conversation)
-        before = await self._load_auto_reply_flag(session, principal.tenant_id, conversation_id)
-        updated = await session.scalar(
-            text(
-                "UPDATE conversations SET ai_auto_reply_enabled = :enabled, updated_at = now() "
-                "WHERE tenant_id = :tid AND id = :cid RETURNING ai_auto_reply_enabled"
-            ),
-            {"enabled": enabled, "tid": principal.tenant_id, "cid": conversation_id},
+        before_enabled = await self._load_auto_reply_flag(
+            session, principal.tenant_id, conversation_id
         )
-        if updated is None:
+        before_max, before_used, before_reason = await self._load_auto_reply_turn_state(
+            session, principal.tenant_id, conversation_id
+        )
+        should_reset = reset_turn_counter or (enabled and not before_enabled)
+        row = (
+            (
+                await session.execute(
+                    text(
+                        "UPDATE conversations SET "
+                        "ai_auto_reply_enabled = :enabled, "
+                        "ai_auto_reply_max_turns = COALESCE(:max_turns, ai_auto_reply_max_turns), "
+                        "ai_auto_reply_turns_used = CASE WHEN :reset THEN 0 "
+                        "ELSE ai_auto_reply_turns_used END, "
+                        "ai_auto_reply_handoff_reason = CASE WHEN :reset THEN NULL "
+                        "ELSE ai_auto_reply_handoff_reason END, "
+                        "updated_at = now() "
+                        "WHERE tenant_id = :tid AND id = :cid "
+                        "RETURNING ai_auto_reply_enabled, ai_auto_reply_max_turns, "
+                        "ai_auto_reply_turns_used, ai_auto_reply_handoff_reason"
+                    ),
+                    {
+                        "enabled": enabled,
+                        "max_turns": max_auto_reply_turns,
+                        "reset": should_reset,
+                        "tid": principal.tenant_id,
+                        "cid": conversation_id,
+                    },
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
             raise _conversation_not_found(conversation_id)
-        after = bool(updated)
-        if after != before:
+        after_enabled = bool(row["ai_auto_reply_enabled"])
+        after_max = int(row["ai_auto_reply_max_turns"])
+        after_used = int(row["ai_auto_reply_turns_used"])
+        after_reason = (
+            str(row["ai_auto_reply_handoff_reason"])
+            if row["ai_auto_reply_handoff_reason"]
+            else None
+        )
+        if (after_enabled, after_max, after_used) != (before_enabled, before_max, before_used):
             await record_audit_event(
                 session=session,
                 tenant_id=principal.tenant_id,
@@ -1364,12 +1539,28 @@ class AutoReplyService:
                 action="ai.auto_reply.updated",
                 resource_type="conversation",
                 resource_id=conversation_id,
-                before_state={"ai_auto_reply_enabled": before},
-                after_state={"ai_auto_reply_enabled": after},
+                before_state={
+                    "ai_auto_reply_enabled": before_enabled,
+                    "max_auto_reply_turns": before_max,
+                    "turns_used": before_used,
+                    "handoff_reason": before_reason,
+                },
+                after_state={
+                    "ai_auto_reply_enabled": after_enabled,
+                    "max_auto_reply_turns": after_max,
+                    "turns_used": after_used,
+                    "handoff_reason": after_reason,
+                },
                 ip_address=ip_address,
                 user_agent=user_agent,
             )
-        return AutoReplySettingRead(conversation_id=conversation_id, ai_auto_reply_enabled=after)
+        return AutoReplySettingRead(
+            conversation_id=conversation_id,
+            ai_auto_reply_enabled=after_enabled,
+            max_auto_reply_turns=after_max,
+            auto_reply_turns_used=after_used,
+            handoff_reason=after_reason,
+        )
 
     # ------------------------------------------------------------------ knowledge base
 
@@ -1900,6 +2091,9 @@ class AutoReplyService:
                 )
 
         enabled = await self._load_auto_reply_flag(session, principal.tenant_id, conversation_id)
+        max_turns, turns_used, handoff_reason = await self._load_auto_reply_turn_state(
+            session, principal.tenant_id, conversation_id
+        )
 
         messages = await self._recent_messages(session, principal.tenant_id, conversation_id)
         inbound = [message for message in messages if message.direction == "inbound"]
@@ -1907,6 +2101,10 @@ class AutoReplyService:
         message_text = (latest_inbound.body_text if latest_inbound else "") or ""
 
         risk_flags = detect_risk_flags(message_text)
+        if not enabled and handoff_reason == "max_turns_reached" and (
+            "max_turns_reached" not in risk_flags
+        ):
+            risk_flags.append("max_turns_reached")
         kb_hits = await self._search_kb(
             session, principal.tenant_id, message_text, request.max_kb_hits
         )
@@ -1920,6 +2118,111 @@ class AutoReplyService:
         customer = await self._customer_summary(
             session, principal.tenant_id, conversation.customer_id
         )
+
+        cap_exceeded = (
+            request.mode == "auto" and enabled and max_turns > 0 and turns_used >= max_turns
+        )
+        if cap_exceeded:
+            await self._force_handoff_max_turns(session, principal, conversation_id)
+            language = detect_reply_language(message_text)
+            customer_name = customer.get("name") or customer.get("company") or ""
+            confidence = compute_confidence(evidence, kb_hits, risk_flags)
+            handoff_draft = (
+                build_grounded_reply(
+                    language=language,
+                    customer_name=customer_name,
+                    evidence=evidence,
+                    kb_hits=kb_hits,
+                    channel_type=conversation.channel_type,
+                )
+                if (evidence or kb_hits)
+                else build_risk_hold_reply(language=language, customer_name=customer_name)
+            )
+            citations_cap: list[dict[str, Any]] = [
+                {
+                    "source_tool_call_id": str(item.get("tool_call_id", "")),
+                    "tool_name": str(item.get("tool_name", "")),
+                }
+                for item in evidence
+            ] + [
+                {
+                    "doc_id": str(hit.get("doc_id", "")),
+                    "chunk_id": str(hit.get("chunk_id", "")),
+                    "doc_title": str(hit.get("doc_title", "")),
+                }
+                for hit in kb_hits
+            ]
+            primary_tc_id: UUID | None = None
+            if evidence:
+                try:
+                    raw_tc = str(evidence[0].get("tool_call_id", "")).removeprefix("tc_")
+                    primary_tc_id = UUID(raw_tc)
+                except ValueError:
+                    primary_tc_id = None
+            proposal_id = await self._create_proposal(
+                session,
+                tenant_id=principal.tenant_id,
+                conversation=conversation,
+                payload={
+                    "body_text": handoff_draft,
+                    "channel_type": conversation.channel_type,
+                    "customer_name": customer_name,
+                    "reasoning_summary": (
+                        f"AI takeover reached per-conversation cap "
+                        f"({turns_used}/{max_turns} turns); "
+                        "auto-paused and handed off to human specialist."
+                    ),
+                    "verified_tool_call_ids": [
+                        str(item.get("tool_call_id", "")) for item in evidence
+                    ],
+                    "tool_evidence": evidence,
+                    "guardrail_reason": "max_turns_reached",
+                },
+                confidence=confidence,
+                citations=citations_cap,
+                source_tool_call_id=primary_tc_id,
+            )
+            await self._record_audit(
+                session,
+                principal,
+                "ai.auto_reply.handoff_max_turns",
+                conversation.id,
+                after_state={
+                    "proposal_id": str(proposal_id),
+                    "turns_used": turns_used,
+                    "max_turns": max_turns,
+                    "reason": "max_turns_reached",
+                },
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+            proposal_bundle = (
+                await self._build_proposal_dispatch(
+                    session,
+                    tenant_id=principal.tenant_id,
+                    conversation=conversation,
+                    proposal_id=proposal_id,
+                )
+                if prepare_dispatch
+                else None
+            )
+            return (
+                AutoReplyRunResponse(
+                    conversation_id=conversation.id,
+                    action="proposal_created",
+                    message_id=None,
+                    proposal_id=proposal_id,
+                    reply_text=handoff_draft,
+                    kb_hits=kb_hits,
+                    tool_evidence=evidence,
+                    risk_flags=list(dict.fromkeys([*risk_flags, "max_turns_reached"])),
+                    confidence=confidence,
+                    handoff_triggered=True,
+                    auto_reply_turns_used=turns_used,
+                    max_auto_reply_turns=max_turns,
+                ),
+                proposal_bundle,
+            )
 
         courtesy = is_courtesy_message(message_text)
         decision = decide_auto_reply(
@@ -1948,6 +2251,8 @@ class AutoReplyService:
                     tool_evidence=evidence,
                     risk_flags=risk_flags,
                     confidence=confidence,
+                    auto_reply_turns_used=turns_used,
+                    max_auto_reply_turns=max_turns,
                 ),
                 None,
             )
@@ -2054,6 +2359,11 @@ class AutoReplyService:
                 if prepare_dispatch
                 else None
             )
+            used_after, cap_after, handoff_now = (
+                await self._record_auto_reply_turn_and_maybe_handoff(
+                    session, principal, conversation.id
+                )
+            )
             return (
                 AutoReplyRunResponse(
                     conversation_id=conversation.id,
@@ -2065,6 +2375,9 @@ class AutoReplyService:
                     tool_evidence=evidence,
                     risk_flags=risk_flags,
                     confidence=confidence,
+                    handoff_triggered=handoff_now,
+                    auto_reply_turns_used=used_after,
+                    max_auto_reply_turns=cap_after,
                 ),
                 dispatch_bundle,
             )
@@ -2130,6 +2443,8 @@ class AutoReplyService:
                 tool_evidence=evidence,
                 risk_flags=risk_flags,
                 confidence=confidence,
+                auto_reply_turns_used=turns_used,
+                max_auto_reply_turns=max_turns,
             ),
             proposal_bundle,
         )

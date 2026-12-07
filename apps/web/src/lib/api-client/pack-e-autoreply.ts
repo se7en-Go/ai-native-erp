@@ -124,16 +124,27 @@ function toOptionalCount(value: unknown): number {
 
 /** 后端响应可能是部分字段 / 空对象（BFF 兜底），统一收敛成契约形状。 */
 export function normalizeAutoReplySetting(
-  raw: Partial<AutoReplySettingRead> | null | undefined,
+  raw: (Partial<AutoReplySettingRead> & Record<string, unknown>) | null | undefined,
   conversationId: string,
 ): AutoReplySettingRead {
-  return {
+  const result: AutoReplySettingRead = {
     conversation_id:
       typeof raw?.conversation_id === "string" && raw.conversation_id
         ? raw.conversation_id
         : conversationId,
     ai_auto_reply_enabled: raw?.ai_auto_reply_enabled === true,
   };
+  if (typeof raw?.max_auto_reply_turns === "number") {
+    result.max_auto_reply_turns = raw.max_auto_reply_turns;
+  }
+  if (typeof raw?.auto_reply_turns_used === "number") {
+    result.auto_reply_turns_used = raw.auto_reply_turns_used;
+  }
+  if (raw && "handoff_reason" in raw) {
+    result.handoff_reason =
+      typeof raw.handoff_reason === "string" ? raw.handoff_reason : null;
+  }
+  return result;
 }
 
 export function normalizeAutoReplyRun(
@@ -161,6 +172,11 @@ export function normalizeAutoReplyRun(
     risk_flags: toStringArray(raw?.risk_flags),
     kb_hits: Array.isArray(raw?.kb_hits) ? raw.kb_hits : [],
     tool_evidence: Array.isArray(raw?.tool_evidence) ? raw.tool_evidence : [],
+    handoff_triggered: raw?.handoff_triggered === true,
+    auto_reply_turns_used:
+      typeof raw?.auto_reply_turns_used === "number" ? raw.auto_reply_turns_used : 0,
+    max_auto_reply_turns:
+      typeof raw?.max_auto_reply_turns === "number" ? raw.max_auto_reply_turns : 5,
   };
 }
 
@@ -224,6 +240,8 @@ export function normalizeCustomerAiProfile(
 // ---------------------------------------------------------------------------
 
 const mockAutoReplyEnabled = new Map<string, boolean>();
+const mockAutoReplyMaxTurns = new Map<string, number>();
+const mockAutoReplyTurnsUsed = new Map<string, number>();
 const mockProfiles = new Map<string, CustomerAiProfile>();
 const mockRunCounts = new Map<string, number>();
 
@@ -346,13 +364,18 @@ export async function fetchAutoReplySetting(
     return { conversation_id: "", ai_auto_reply_enabled: false };
   }
   if (shouldUseMockApi()) {
+    const used = mockAutoReplyTurnsUsed.get(conversationId) ?? 0;
+    const cap = mockAutoReplyMaxTurns.get(conversationId) ?? 5;
     return {
       conversation_id: conversationId,
       ai_auto_reply_enabled:
         mockAutoReplyEnabled.get(conversationId) ?? MOCK_AUTO_REPLY_DEFAULT,
+      max_auto_reply_turns: cap,
+      auto_reply_turns_used: used,
+      handoff_reason: cap > 0 && used >= cap ? "max_turns_reached" : null,
     };
   }
-  const raw = await bffFetch<Partial<AutoReplySettingRead>>(
+  const raw = await bffFetch<Partial<AutoReplySettingRead> & Record<string, unknown>>(
     `/v1/ai/conversations/${conversationId}/auto-reply`,
   );
   return normalizeAutoReplySetting(raw, conversationId);
@@ -382,20 +405,43 @@ export async function fetchCustomerAiProfile(
 // 写操作
 // ---------------------------------------------------------------------------
 
-/** PATCH /v1/ai/conversations/{id}/auto-reply —— 开关本会话的 AI 自动回复。 */
+/** PATCH /v1/ai/conversations/{id}/auto-reply —— 开关本会话的 AI 自动回复及轮次上限。 */
 export async function updateAutoReplySetting(
   conversationId: string,
   enabled: boolean,
+  options?: { maxAutoReplyTurns?: number; resetTurnCounter?: boolean },
 ): Promise<AutoReplySettingRead> {
   if (shouldUseMockApi()) {
+    const prev = mockAutoReplyEnabled.get(conversationId) ?? MOCK_AUTO_REPLY_DEFAULT;
     mockAutoReplyEnabled.set(conversationId, enabled);
-    return { conversation_id: conversationId, ai_auto_reply_enabled: enabled };
+    if (typeof options?.maxAutoReplyTurns === "number") {
+      mockAutoReplyMaxTurns.set(conversationId, options.maxAutoReplyTurns);
+    }
+    if (options?.resetTurnCounter || (enabled && !prev)) {
+      mockAutoReplyTurnsUsed.set(conversationId, 0);
+    }
+    const maxTurns = mockAutoReplyMaxTurns.get(conversationId) ?? 5;
+    const turnsUsed = mockAutoReplyTurnsUsed.get(conversationId) ?? 0;
+    return {
+      conversation_id: conversationId,
+      ai_auto_reply_enabled: enabled,
+      max_auto_reply_turns: maxTurns,
+      auto_reply_turns_used: turnsUsed,
+      handoff_reason: maxTurns > 0 && turnsUsed >= maxTurns ? "max_turns_reached" : null,
+    };
   }
-  const raw = await bffFetch<Partial<AutoReplySettingRead>>(
+  const body: Record<string, unknown> = { enabled };
+  if (typeof options?.maxAutoReplyTurns === "number") {
+    body.max_auto_reply_turns = options.maxAutoReplyTurns;
+  }
+  if (options?.resetTurnCounter) {
+    body.reset_turn_counter = true;
+  }
+  const raw = await bffFetch<Partial<AutoReplySettingRead> & Record<string, unknown>>(
     `/v1/ai/conversations/${conversationId}/auto-reply`,
     {
       method: "PATCH",
-      body: JSON.stringify({ enabled }),
+      body: JSON.stringify(body),
     },
   );
   const setting = normalizeAutoReplySetting(raw, conversationId);

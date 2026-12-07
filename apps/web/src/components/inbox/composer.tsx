@@ -7,9 +7,13 @@ import {
   ArrowRight,
   DatabaseZap,
   FileText,
+  ListChecks,
+  Mic,
   Paperclip,
+  Reply,
   Sparkles,
   Send,
+  Square,
   StickyNote,
   Languages,
   ShieldCheck,
@@ -32,6 +36,19 @@ import {
   isMarketplaceImChannel,
   type InboxMessage,
 } from "@/components/inbox/message-thread";
+import {
+  WhatsAppInteractiveBuilder,
+} from "@/components/inbox/whatsapp-interactive-builder";
+import {
+  WhatsAppTemplatePicker,
+  type SelectedWhatsAppTemplatePayload,
+} from "@/components/inbox/whatsapp-template-picker";
+import {
+  formatInboxComplianceError,
+  isWhatsAppChannel,
+  isWhatsAppCswExpired,
+  type WhatsAppInteractivePayload,
+} from "@/lib/api-client/whatsapp-inbox";
 import { fetchInboxAssist, fetchQuickReplies } from "@/lib/phase3b-data";
 import { proposeGroundedReply } from "@/lib/data-source";
 import { useI18n } from "@/lib/i18n";
@@ -55,20 +72,26 @@ export const TARGET_LANGUAGES = [
 
 export type TargetLanguageCode = (typeof TARGET_LANGUAGES)[number]["code"];
 
-/** Pack B：发图片 / PDF 的文件选择器接受的类型。 */
-export const ATTACHMENT_ACCEPT = "image/*,.pdf,.xlsx,.csv,.txt";
+/** Pack B + WhatsApp 富媒体：支持图片、音频语音、视频、PDF/表格/文档。 */
+export const ATTACHMENT_ACCEPT =
+  "image/*,audio/ogg,audio/mpeg,audio/mp4,audio/aac,audio/amr,audio/webm,video/mp4,video/3gpp,.pdf,.xlsx,.csv,.txt,.ogg,.mp3,.m4a,.mp4,.3gp,.webm";
 
 export function InboxComposer({
   conversation,
   messages = [],
   insertRequest = null,
+  replyToMessage = null,
+  onClearReplyTo,
 }: {
   conversation: ConversationSummary | null;
   messages?: readonly InboxMessage[];
   /** 外部（抽屉里的「插入报价/库存」）向草稿追加文本；每次传入新对象即插入一次。 */
   insertRequest?: { text: string; nonce: number } | null;
+  /** 选中的引用回复目标消息。 */
+  replyToMessage?: InboxMessage | null;
+  onClearReplyTo?: () => void;
 }) {
-  const { t, bi } = useI18n();
+  const { t, bi, locale } = useI18n();
   const queryClient = useQueryClient();
 
   const [bodyText, setBodyText] = useState("");
@@ -85,6 +108,11 @@ export function InboxComposer({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
+  const [interactiveOpen, setInteractiveOpen] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // 抽屉里点「插入报价/库存」：直接追加到当前草稿，发送仍需人工确认。
@@ -185,6 +213,7 @@ export function InboxComposer({
         body_text: finalBody,
         target_language: liveTranslate ? targetLang : undefined,
         translate_before_send: mode === "outbound" && liveTranslate,
+        reply_to_message_id: mode === "outbound" ? (replyToMessage?.id ?? null) : null,
       });
     },
     onSuccess: () => {
@@ -192,27 +221,35 @@ export function InboxComposer({
       setTranslatedPreview("");
       setComplianceError(null);
       setAssistNotice(null);
+      onClearReplyTo?.();
       if (conversation) {
         void queryClient.invalidateQueries({
           queryKey: ["inbox", "messages", conversation.id],
         });
         void queryClient.invalidateQueries({ queryKey: ["inbox", "conversations"] });
+        void queryClient.invalidateQueries({
+          queryKey: ["ai", "auto-reply-setting", conversation.id],
+        });
       }
     },
     onError: (err) => {
-      if (err instanceof BffApiError) {
-        setComplianceError(`${err.code}: ${err.detail}`);
-      } else {
-        setComplianceError(bi("消息发送失败，请重试。", "Failed to deliver message."));
-      }
+      setComplianceError(
+        formatInboxComplianceError(err, locale === "en" ? "en" : "zh"),
+      );
     },
   });
 
-  // Pack B：图片 / PDF 附件上传（multipart，成功后刷新消息流）。
+  // Pack B + 富媒体：图片 / 音视频 / PDF 上传（multipart）。
   const attachmentMutation = useMutation({
-    mutationFn: async () => {
-      if (!conversation || !selectedFile) return null;
-      return uploadInboxAttachment(conversation.id, selectedFile, bodyText);
+    mutationFn: async (overrideFile?: File) => {
+      const targetFile = overrideFile ?? selectedFile;
+      if (!conversation || !targetFile) return null;
+      return uploadInboxAttachment(
+        conversation.id,
+        targetFile,
+        overrideFile ? undefined : bodyText,
+        mode === "outbound" ? (replyToMessage?.id ?? null) : null,
+      );
     },
     onSuccess: () => {
       setSelectedFile(null);
@@ -222,7 +259,41 @@ export function InboxComposer({
       );
       setBodyText("");
       setTranslatedPreview("");
+      onClearReplyTo?.();
       if (fileInputRef.current) fileInputRef.current.value = "";
+      if (conversation) {
+        void queryClient.invalidateQueries({
+          queryKey: ["inbox", "messages", conversation.id],
+        });
+        void queryClient.invalidateQueries({ queryKey: ["inbox", "conversations"] });
+        void queryClient.invalidateQueries({
+          queryKey: ["ai", "auto-reply-setting", conversation.id],
+        });
+      }
+    },
+    onError: (error) => {
+      setAttachmentNotice(null);
+      setAttachmentError(
+        formatInboxComplianceError(error, locale === "en" ? "en" : "zh"),
+      );
+    },
+  });
+
+  const templateSendMutation = useMutation({
+    mutationFn: async (tpl: SelectedWhatsAppTemplatePayload) => {
+      if (!conversation) return null;
+      return sendConversationMessage(conversation.id, {
+        direction: "outbound",
+        content_type: "template",
+        body_text: tpl.body_text,
+        template_name: tpl.template_name,
+        template_language: tpl.template_language,
+        template_components: tpl.template_components,
+      });
+    },
+    onSuccess: () => {
+      setTemplatePickerOpen(false);
+      setComplianceError(null);
       if (conversation) {
         void queryClient.invalidateQueries({
           queryKey: ["inbox", "messages", conversation.id],
@@ -230,15 +301,86 @@ export function InboxComposer({
         void queryClient.invalidateQueries({ queryKey: ["inbox", "conversations"] });
       }
     },
-    onError: (error) => {
-      setAttachmentNotice(null);
-      setAttachmentError(
-        error instanceof BffApiError
-          ? `${error.code}: ${error.detail}`
-          : bi("附件上传失败，请重试。", "Attachment upload failed. Please retry.")
-      );
+    onError: (err) => {
+      setComplianceError(formatInboxComplianceError(err, locale === "en" ? "en" : "zh"));
     },
   });
+
+  const interactiveSendMutation = useMutation({
+    mutationFn: async (payload: WhatsAppInteractivePayload) => {
+      if (!conversation) return null;
+      return sendConversationMessage(conversation.id, {
+        direction: "outbound",
+        content_type: "text",
+        body_text: payload.body_text,
+        reply_to_message_id: replyToMessage?.id ?? null,
+        interactive: payload as unknown as Record<string, unknown>,
+      });
+    },
+    onSuccess: () => {
+      setInteractiveOpen(false);
+      setComplianceError(null);
+      onClearReplyTo?.();
+      if (conversation) {
+        void queryClient.invalidateQueries({
+          queryKey: ["inbox", "messages", conversation.id],
+        });
+        void queryClient.invalidateQueries({ queryKey: ["inbox", "conversations"] });
+      }
+    },
+    onError: (err) => {
+      setComplianceError(formatInboxComplianceError(err, locale === "en" ? "en" : "zh"));
+    },
+  });
+
+  async function toggleVoiceRecording() {
+    if (isRecording && mediaRecorderRef.current) {
+      mediaRecorderRef.current.stop();
+      setIsRecording(false);
+      return;
+    }
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === "undefined"
+    ) {
+      setAttachmentError(
+        bi(
+          "当前浏览器环境不支持语音录制，请改用附件按钮上传音频文件。",
+          "Voice recording is unavailable in this browser; upload an audio file instead.",
+        ),
+      );
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported("audio/ogg;codecs=opus")
+        ? "audio/ogg;codecs=opus"
+        : "audio/webm";
+      const recorder = new MediaRecorder(stream, { mimeType });
+      recordedChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        stream.getTracks().forEach((track) => track.stop());
+        const blob = new Blob(recordedChunksRef.current, { type: mimeType });
+        const ext = mimeType.includes("ogg") ? "ogg" : "webm";
+        const voiceFile = new File([blob], `voice_${Date.now()}.${ext}`, {
+          type: mimeType.split(";")[0],
+        });
+        attachmentMutation.mutate(voiceFile);
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setAttachmentError(null);
+      setIsRecording(true);
+    } catch {
+      setAttachmentError(
+        bi("无法访问麦克风，请检查浏览器权限。", "Microphone access denied or unavailable."),
+      );
+    }
+  }
 
   // 「AI 查库生成提案」：让 AI 先跑确定性 SQL 工具，再生成带 ERP 证据的待审提案。
   const proposeMutation = useMutation({
@@ -412,6 +554,53 @@ export function InboxComposer({
           </p>
         )}
 
+        {replyToMessage && (
+          <div
+            data-testid="composer-reply-to-bar"
+            className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/80 px-2.5 py-1.5 text-[11.5px] text-emerald-950 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-100"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <Reply className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+              <span className="truncate">
+                {bi("引用回复：", "Replying to: ")}
+                {replyToMessage.body_text || bi("(附件消息)", "(Attachment)")}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="composer-reply-to-clear"
+              aria-label={bi("取消引用", "Clear quote")}
+              onClick={() => onClearReplyTo?.()}
+              className="rounded p-0.5 text-emerald-700 hover:bg-emerald-200/70 dark:text-emerald-200"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+
+        {isWhatsAppChannel(conversation.channel_type) && isWhatsAppCswExpired(conversation) && (
+          <div
+            data-testid="wa-csw-expired-banner"
+            className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-[11.5px] text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100"
+          >
+            <span>
+              {bi(
+                "已超过 WhatsApp 24 小时免费回复窗口：请发送已过审模板消息（Template）重新触达买家。",
+                "24-hour WhatsApp window expired: send an approved WhatsApp Template to re-engage.",
+              )}
+            </span>
+            <button
+              type="button"
+              data-testid="wa-csw-open-template-btn"
+              onClick={() => setTemplatePickerOpen(true)}
+              className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700"
+            >
+              <FileText className="h-3 w-3" />
+              <span>{bi("选择模板发送", "Choose Template")}</span>
+            </button>
+          </div>
+        )}
+
         {selectedFile && (
           <div
             data-testid="attach-preview-pill"
@@ -554,13 +743,55 @@ export function InboxComposer({
             <button
               type="button"
               data-testid="attach-file-btn"
-              aria-label={bi("发图片 / PDF", "Attach image or PDF")}
+              aria-label={bi("发图片 / PDF / 音视频", "Attach image, PDF or audio/video")}
               onClick={() => fileInputRef.current?.click()}
               className="inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-gray-50 px-2 py-1 text-[11.5px] font-semibold text-gray-700 transition-colors hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300 dark:hover:border-blue-500/40 dark:hover:bg-blue-500/10 dark:hover:text-blue-300"
             >
               <Paperclip className="h-3.5 w-3.5" />
-              <span>{bi("发图片 / PDF", "Attach image / PDF")}</span>
+              <span>{bi("发图片 / PDF / 音视频", "Attach media / PDF")}</span>
             </button>
+
+            {isWhatsAppChannel(conversation.channel_type) && (
+              <>
+                <button
+                  type="button"
+                  data-testid="wa-open-template-picker-btn"
+                  onClick={() => setTemplatePickerOpen(true)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11.5px] font-semibold text-emerald-800 transition-colors hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  <span>{bi("WhatsApp 模板", "Templates")}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="wa-open-interactive-btn"
+                  onClick={() => setInteractiveOpen(true)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2 py-1 text-[11.5px] font-semibold text-blue-800 transition-colors hover:bg-blue-100 dark:border-blue-500/30 dark:bg-blue-500/10 dark:text-blue-200"
+                >
+                  <ListChecks className="h-3.5 w-3.5" />
+                  <span>{bi("互动按钮/菜单", "Interactive")}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="wa-voice-record-btn"
+                  onClick={() => void toggleVoiceRecording()}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11.5px] font-semibold transition-colors ${
+                    isRecording
+                      ? "border-rose-500 bg-rose-50 text-rose-700 dark:border-rose-500 dark:bg-rose-500/15 dark:text-rose-200"
+                      : "border-gray-200 bg-gray-50 text-gray-700 hover:border-blue-200 hover:bg-blue-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300"
+                  }`}
+                >
+                  {isRecording ? (
+                    <Square className="h-3 w-3 fill-current" />
+                  ) : (
+                    <Mic className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {isRecording ? bi("停止并发送", "Stop & Send") : bi("录语音", "Voice")}
+                  </span>
+                </button>
+              </>
+            )}
           </div>
 
           <button
@@ -574,7 +805,7 @@ export function InboxComposer({
             onClick={() => {
               // 选中文件时发送即上传（可带 textarea 里的说明作为 caption）。
               if (selectedFile) {
-                attachmentMutation.mutate();
+                attachmentMutation.mutate(undefined);
                 return;
               }
               sendMutation.mutate();
@@ -590,6 +821,25 @@ export function InboxComposer({
           </button>
         </div>
       </div>
+
+      <WhatsAppTemplatePicker
+        channelAccountId={conversation.channel_account_id}
+        open={templatePickerOpen}
+        onClose={() => setTemplatePickerOpen(false)}
+        sending={templateSendMutation.isPending}
+        onSendTemplate={async (tpl) => {
+          await templateSendMutation.mutateAsync(tpl);
+        }}
+      />
+
+      <WhatsAppInteractiveBuilder
+        open={interactiveOpen}
+        onClose={() => setInteractiveOpen(false)}
+        sending={interactiveSendMutation.isPending}
+        onSendInteractive={async (payload) => {
+          await interactiveSendMutation.mutateAsync(payload);
+        }}
+      />
     </div>
   );
 }

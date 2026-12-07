@@ -74,9 +74,19 @@ class NormalizedStatusEvent(BaseModel):
     read_through_recipient_id: str | None = None
 
 
+class NormalizedReactionEvent(BaseModel):
+    external_event_id: str
+    external_account_id: str
+    target_external_message_id: str
+    sender_identity_value: str
+    emoji: str = ""
+    timestamp: datetime
+
+
 class NormalizedWebhookBatch(BaseModel):
     inbound_events: list[NormalizedInboundEvent] = Field(default_factory=list)
     status_events: list[NormalizedStatusEvent] = Field(default_factory=list)
+    reactions: list[NormalizedReactionEvent] = Field(default_factory=list)
     account_updates: list[dict[str, Any]] = Field(default_factory=list)
 
 
@@ -107,6 +117,7 @@ class OutboundSendResult(BaseModel):
     external_message_id: str | None = None
     error_code: int | None = None
     error_message: str | None = None
+    error_explanation: dict[str, Any] | None = None
     retryable: bool = False
     estimated_cost_usd: Decimal = Decimal("0.000000")
     pricing_category: str | None = None

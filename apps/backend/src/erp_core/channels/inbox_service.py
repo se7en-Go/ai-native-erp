@@ -16,6 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from erp_core.channels.adapters.base import OutboundMessageRequest
 from erp_core.channels.adapters.whatsapp import WhatsAppAdapter
+from erp_core.channels.adapters.whatsapp_meta import WhatsAppInteractivePayload
+from erp_core.channels.ecommerce.base import CredentialVaultHelper
 from erp_core.channels.inbox_schemas import (
     CONVERSATION_PINNED_STATE_KEY,
     CONVERSATION_PRECHAT_STATE_KEY,
@@ -60,6 +62,14 @@ ALLOWED_INBOX_ATTACHMENT_MIME_TYPES: frozenset[str] = frozenset(
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "text/csv",
         "text/plain",
+        "audio/ogg",
+        "audio/mpeg",
+        "audio/mp4",
+        "audio/aac",
+        "audio/amr",
+        "audio/webm",
+        "video/mp4",
+        "video/3gpp",
     }
 )
 # When object storage is unreachable (local unit tests / degraded MinIO) the outbound
@@ -587,6 +597,43 @@ class InboxService:
             meta["translate_to"] = target_lang
             meta["translated_preview"] = translated_preview
 
+        effective_body_text = req.body_text
+        if req.interactive is not None:
+            try:
+                interactive_obj = WhatsAppInteractivePayload.model_validate(req.interactive)
+            except Exception as exc:
+                raise PermissionError(f"ERR_INVALID_INTERACTIVE_MESSAGE: {exc}") from exc
+            meta["interactive"] = interactive_obj.model_dump(mode="json")
+            if not (effective_body_text or "").strip():
+                effective_body_text = interactive_obj.body_text
+
+        if req.content_type == MessageContentType.TEMPLATE and req.template_name:
+            meta.setdefault("template_name", req.template_name)
+            meta.setdefault("template_language", req.template_language or "en_US")
+            if not (effective_body_text or "").strip():
+                effective_body_text = f"[Template: {req.template_name}]"
+
+        reply_to_ext_id: str | None = None
+        if req.reply_to_message_id is not None:
+            quoted_msg = (
+                await session.execute(
+                    select(Message).where(
+                        Message.tenant_id == tenant_id,
+                        Message.conversation_id == conversation_id,
+                        Message.id == req.reply_to_message_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if quoted_msg is None:
+                raise LookupError("Quoted message not found")
+            reply_to_ext_id = quoted_msg.external_message_id
+            meta["reply_to"] = {
+                "message_id": str(quoted_msg.id),
+                "external_message_id": quoted_msg.external_message_id,
+                "sender_type": quoted_msg.sender_type,
+                "body_preview": str(quoted_msg.body_text or "")[:120],
+            }
+
         now_ts = datetime.now(UTC)
         msg_id = uuid.uuid4()
 
@@ -657,7 +704,7 @@ class InboxService:
             sender_type=MessageSenderType.HUMAN_AGENT.value,
             sender_id=str(principal.user_id),
             content_type=req.content_type.value,
-            body_text=req.body_text,
+            body_text=effective_body_text,
             body_sanitized_html=req.body_html,
             channel_metadata=meta,
             delivery_status=DeliveryStatus.QUEUED.value,
@@ -666,8 +713,11 @@ class InboxService:
         )
         session.add(msg)
         conv.last_outbound_at = now_ts
-        conv.last_message_preview = (req.body_text or "")[:180]
+        conv.last_message_preview = (effective_body_text or "")[:180]
         conv.unread_count = 0
+        # A human agent replying resets the per-conversation AI turn cap counter.
+        conv.ai_auto_reply_turns_used = 0
+        conv.ai_auto_reply_handoff_reason = None
         conv.updated_at = now_ts
         await session.flush()
 
@@ -680,11 +730,12 @@ class InboxService:
             conversation_id=conversation_id,
             message_id=msg_id,
             content_type=req.content_type,
-            body_text=req.body_text,
+            body_text=effective_body_text,
             body_html=req.body_html,
             template_name=req.template_name,
             template_language=req.template_language,
             template_components=req.template_components,
+            in_reply_to=reply_to_ext_id,
             subject=conv.subject,
             metadata=meta,
         )
@@ -715,6 +766,7 @@ class InboxService:
         mime_type: str,
         content: bytes,
         caption: str | None = None,
+        reply_to_message_id: uuid.UUID | None = None,
         storage: AttachmentStore | None = None,
         outbound_enqueue_fn: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> SendInboxMessageResponse:
@@ -792,6 +844,27 @@ class InboxService:
         if inline_bytes_b64 is not None:
             meta["storage_fallback"] = "inline"
 
+        reply_to_ext_id: str | None = None
+        if reply_to_message_id is not None:
+            quoted_msg = (
+                await session.execute(
+                    select(Message).where(
+                        Message.tenant_id == tenant_id,
+                        Message.conversation_id == conversation_id,
+                        Message.id == reply_to_message_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if quoted_msg is None:
+                raise LookupError("Quoted message not found")
+            reply_to_ext_id = quoted_msg.external_message_id
+            meta["reply_to"] = {
+                "message_id": str(quoted_msg.id),
+                "external_message_id": quoted_msg.external_message_id,
+                "sender_type": quoted_msg.sender_type,
+                "body_preview": str(quoted_msg.body_text or "")[:120],
+            }
+
         msg = Message(
             id=msg_id,
             tenant_id=tenant_id,
@@ -813,6 +886,8 @@ class InboxService:
         conv.last_outbound_at = now_ts
         conv.last_message_preview = body_text[:180]
         conv.unread_count = 0
+        conv.ai_auto_reply_turns_used = 0
+        conv.ai_auto_reply_handoff_reason = None
         conv.updated_at = now_ts
         await session.flush()
 
@@ -826,6 +901,7 @@ class InboxService:
             message_id=msg_id,
             content_type=content_type,
             body_text=effective_caption or None,
+            in_reply_to=reply_to_ext_id,
             subject=conv.subject,
             metadata=meta,
         )
@@ -900,6 +976,111 @@ class InboxService:
         if inline is None:
             raise LookupError("Attachment not found")
         return inline, mime_type, filename
+
+    async def react_to_message(
+        self,
+        session: AsyncSession,
+        redis: Redis,
+        tenant_id: uuid.UUID,
+        principal: CurrentPrincipal,
+        conversation_id: uuid.UUID,
+        message_id: uuid.UUID,
+        emoji: str,
+        *,
+        whatsapp_transport: Any | None = None,
+    ) -> MessageRead:
+        """Add/replace/clear a human agent's reaction on a message and sync to WhatsApp."""
+        conv = (
+            await session.execute(
+                select(Conversation).where(
+                    Conversation.tenant_id == tenant_id,
+                    Conversation.id == conversation_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if conv is None:
+            raise LookupError("Conversation not found")
+        acct = await self._account(session, tenant_id, conv.channel_account_id)
+        if not agent_can_access_conversation(principal, conv, acct):
+            raise ConversationAccessDeniedError("ERR_CONVERSATION_ACCESS_DENIED")
+
+        msg = (
+            await session.execute(
+                select(Message).where(
+                    Message.tenant_id == tenant_id,
+                    Message.conversation_id == conversation_id,
+                    Message.id == message_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if msg is None:
+            raise LookupError("Message not found")
+
+        cleaned_emoji = emoji.strip()
+        meta = dict(msg.channel_metadata or {})
+        existing = meta.get("reactions")
+        reactions: list[dict[str, Any]] = (
+            [dict(item) for item in existing if isinstance(item, dict)]
+            if isinstance(existing, list)
+            else []
+        )
+        actor_id = str(principal.user_id)
+        filtered = [
+            item
+            for item in reactions
+            if not (item.get("actor_type") == "human_agent" and item.get("actor_id") == actor_id)
+        ]
+        if cleaned_emoji:
+            filtered.append(
+                {
+                    "emoji": cleaned_emoji,
+                    "actor_type": "human_agent",
+                    "actor_id": actor_id,
+                    "updated_at": datetime.now(UTC).isoformat(),
+                }
+            )
+        meta["reactions"] = filtered
+
+        if (
+            conv.channel_type
+            in (ChannelType.WHATSAPP_CLOUD.value, ChannelType.WHATSAPP_COEXISTENCE.value)
+            and msg.external_message_id
+        ):
+            try:
+                creds, _ = await CredentialVaultHelper().load_secret_json(
+                    session, tenant_id, conv.channel_account_id, "oauth_token"
+                )
+                access_token = str(creds.get("access_token") or "")
+                recipient_id = await self._recipient_id(session, tenant_id, conv)
+                if access_token and recipient_id:
+                    adapter = WhatsAppAdapter(http_transport=whatsapp_transport)
+                    send_res = await adapter.send_reaction(
+                        external_account_id=acct.external_account_id,
+                        recipient_id=recipient_id,
+                        target_external_message_id=msg.external_message_id,
+                        emoji=cleaned_emoji,
+                        access_token=access_token,
+                    )
+                    if not send_res.success and send_res.error_explanation:
+                        meta["last_reaction_error"] = send_res.error_explanation
+            except Exception:  # noqa: BLE001 - UI reaction still persists locally
+                pass
+
+        msg.channel_metadata = meta
+        await session.flush()
+        await redis.publish(
+            f"inbox:events:{tenant_id}",
+            json.dumps(
+                {
+                    "event": "message.reaction_updated",
+                    "conversation_id": str(conversation_id),
+                    "message_id": str(message_id),
+                    "emoji": cleaned_emoji,
+                    **self._event_scope(conv, acct),
+                }
+            ),
+        )
+        return MessageRead.model_validate(msg)
 
     async def update_conversation(
         self,

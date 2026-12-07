@@ -420,6 +420,12 @@ async def create_or_resume_widget_session(
 
         cfg = acct["config"] or {}
         default_ai_auto_reply = cfg.get("default_ai_auto_reply") is True
+        raw_max_turns = cfg.get("default_ai_auto_reply_max_turns")
+        default_ai_max_turns = (
+            min(100, max(0, raw_max_turns))
+            if isinstance(raw_max_turns, int) and not isinstance(raw_max_turns, bool)
+            else 5
+        )
         cors_headers = _enforce_origin(origin, _allowed_origins_for_config(cfg))
         for k, v in cors_headers.items():
             response.headers[k] = v
@@ -505,10 +511,10 @@ async def create_or_resume_widget_session(
                     "INSERT INTO conversations ("
                     "id, tenant_id, customer_id, channel_account_id, channel_type, "
                     "external_thread_id, conversation_mode, status, ai_auto_reply_enabled, "
-                    "channel_policy_state"
+                    "ai_auto_reply_max_turns, channel_policy_state"
                     ") VALUES ("
                     ":id, :tid, :cid, :aid, :ctype, :thread, :mode, :status, "
-                    ":ai_auto_reply, CAST(:policy AS jsonb)"
+                    ":ai_auto_reply, :ai_max_turns, CAST(:policy AS jsonb)"
                     ")"
                 ),
                 {
@@ -521,6 +527,7 @@ async def create_or_resume_widget_session(
                     "mode": ConversationMode.B2C_SUPPORT.value,
                     "status": ConversationStatus.OPEN.value,
                     "ai_auto_reply": default_ai_auto_reply,
+                    "ai_max_turns": default_ai_max_turns,
                     "policy": json.dumps(
                         {
                             "page_url": payload.page_url,

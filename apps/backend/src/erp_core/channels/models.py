@@ -162,6 +162,13 @@ class Conversation(Base):
     status: Mapped[str] = mapped_column(Text, nullable=False, default="open")
     assigned_user_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
     ai_autonomy_override: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ai_auto_reply_max_turns: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=5, server_default=text("5")
+    )
+    ai_auto_reply_turns_used: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    ai_auto_reply_handoff_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     csw_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     fep_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ctwa_clid: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -287,5 +294,48 @@ class SuppressionEntry(Base):
         PG_UUID(as_uuid=True), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+
+
+class WhatsAppTemplate(Base):
+    """Cached Meta WhatsApp message template per workspace channel account."""
+
+    __tablename__ = "whatsapp_templates"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "channel_account_id",
+            "name",
+            "language",
+            name="uq_whatsapp_templates_tenant_acct_name_lang",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    tenant_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    channel_account_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("channel_accounts.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    external_template_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    language: Mapped[str] = mapped_column(Text, nullable=False, default="en_US")
+    category: Mapped[str] = mapped_column(Text, nullable=False, default="UTILITY")
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="PENDING")
+    components: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    rejected_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_synced_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("now()")
     )

@@ -63,6 +63,7 @@ class ChannelAccountRead(BaseModel):
     visibility_scope: Literal["shared", "personal"] = "shared"
     bot_username: str | None = None
     default_ai_auto_reply: bool = False
+    default_ai_auto_reply_max_turns: int = 5
 
 
 class UpdateChannelOwnershipRequest(BaseModel):
@@ -73,6 +74,7 @@ class UpdateChannelOwnershipRequest(BaseModel):
 
 class UpdateChannelAiTakeoverRequest(BaseModel):
     default_ai_auto_reply: bool
+    default_ai_auto_reply_max_turns: int | None = Field(default=None, ge=0, le=100)
 
 
 class DisconnectChannelResponse(BaseModel):
@@ -184,6 +186,14 @@ def _account_columns() -> list[Any]:
         "THEN (channel_accounts.config->>'default_ai_auto_reply')::boolean "
         "ELSE false END"
     ).label("default_ai_auto_reply")
+    default_ai_auto_reply_max_turns: Any = literal_column(
+        "CASE WHEN jsonb_typeof("
+        "channel_accounts.config->'default_ai_auto_reply_max_turns'"
+        ") = 'number' "
+        "THEN LEAST(100, GREATEST(0, "
+        "(channel_accounts.config->>'default_ai_auto_reply_max_turns')::int)) "
+        "ELSE 5 END"
+    ).label("default_ai_auto_reply_max_turns")
     return [
         ChannelAccount.id,
         ChannelAccount.channel_type,
@@ -197,6 +207,7 @@ def _account_columns() -> list[Any]:
         ChannelAccount.visibility_scope,
         bot_username,
         default_ai_auto_reply,
+        default_ai_auto_reply_max_turns,
     ]
 
 
@@ -345,7 +356,11 @@ async def update_channel_ai_takeover(
                     "SELECT owner_user_id, visibility_scope, "
                     "CASE WHEN jsonb_typeof(config->'default_ai_auto_reply') = 'boolean' "
                     "THEN (config->>'default_ai_auto_reply')::boolean "
-                    "ELSE false END AS default_ai_auto_reply "
+                    "ELSE false END AS default_ai_auto_reply, "
+                    "CASE WHEN jsonb_typeof(config->'default_ai_auto_reply_max_turns') = 'number' "
+                    "THEN LEAST(100, GREATEST(0, "
+                    "(config->>'default_ai_auto_reply_max_turns')::int)) "
+                    "ELSE 5 END AS default_ai_auto_reply_max_turns "
                     "FROM channel_accounts WHERE tenant_id = :tid AND id = :aid"
                 ),
                 {"tid": principal.tenant_id, "aid": account_id},
@@ -366,24 +381,45 @@ async def update_channel_ai_takeover(
             status_code=status.HTTP_403_FORBIDDEN, detail="ERR_INSUFFICIENT_ROLE"
         )
 
+    next_max_turns = (
+        int(payload.default_ai_auto_reply_max_turns)
+        if payload.default_ai_auto_reply_max_turns is not None
+        else int(row["default_ai_auto_reply_max_turns"])
+    )
     await session.execute(
         text(
             "UPDATE channel_accounts "
             "SET config = jsonb_set("
+            "    jsonb_set("
             "        COALESCE(config, CAST('{}' AS jsonb)), "
             "        '{default_ai_auto_reply}', "
             "        to_jsonb(CAST(:enabled AS boolean)), "
             "        true"
             "    ), "
-            "    updated_at = now() "
+            "    '{default_ai_auto_reply_max_turns}', "
+            "    to_jsonb(CAST(:max_turns AS int)), "
+            "    true"
+            "), updated_at = now() "
             "WHERE tenant_id = :tid AND id = :aid"
         ),
         {
             "enabled": payload.default_ai_auto_reply,
+            "max_turns": next_max_turns,
             "tid": principal.tenant_id,
             "aid": account_id,
         },
     )
+    before_audit: dict[str, Any] = {
+        "default_ai_auto_reply": bool(row["default_ai_auto_reply"]),
+    }
+    after_audit: dict[str, Any] = {
+        "default_ai_auto_reply": payload.default_ai_auto_reply,
+    }
+    if payload.default_ai_auto_reply_max_turns is not None:
+        before_audit["default_ai_auto_reply_max_turns"] = int(
+            row["default_ai_auto_reply_max_turns"]
+        )
+        after_audit["default_ai_auto_reply_max_turns"] = next_max_turns
     await record_audit_event(
         session=session,
         tenant_id=principal.tenant_id,
@@ -392,8 +428,8 @@ async def update_channel_ai_takeover(
         action="channel.ai_takeover_updated",
         resource_type="channel_account",
         resource_id=account_id,
-        before_state={"default_ai_auto_reply": bool(row["default_ai_auto_reply"])},
-        after_state={"default_ai_auto_reply": payload.default_ai_auto_reply},
+        before_state=before_audit,
+        after_state=after_audit,
     )
     return await _load_account(session, principal.tenant_id, account_id)
 
